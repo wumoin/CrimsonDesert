@@ -27,6 +27,7 @@ MarriageCommitTarget installedTarget{};
 MarriageEligibility originalEligibility = nullptr;
 LivingPartnerLookup originalLookup = nullptr;
 PartnerSpawnControl originalSpawnControl = nullptr;
+PartnerSpawnControlWithRecallMode originalSpawnControlWithRecallMode = nullptr;
 NativePartnerCreate originalPartnerCreate = nullptr;
 NativePartnerRestore originalPartnerRestore = nullptr;
 NativeDivorceCurrent originalDivorceCurrent = nullptr;
@@ -323,7 +324,7 @@ void* __fastcall replacementDialogueEndRequest(void* request, DWORD* result, voi
     return handleTargetRequest(originalDialogueEndRequest, request, result, context, true,"end");
 }
 
-struct RuntimeActionContext { const MarriageCommitTarget* layout; PartnerSpawnControl original; void* component; std::uint16_t playable; };
+struct RuntimeActionContext { const MarriageCommitTarget* layout; PartnerSpawnCall original; void* component; std::uint16_t playable; };
 DWORD invokeSinglePartner(void* raw, DWORD key, bool spawn) {
     const auto& call = *static_cast<RuntimeActionContext*>(raw);
     if(!spawn && HasSelectedPartnerSummon()) {
@@ -352,7 +353,7 @@ void* __fastcall replacementDivorceByKey(void* component, DWORD* result, std::ui
             char text[192];sprintf_s(text,"DIVORCE REQUEST: source=keyed playable=%u key=%lu callerRVA=0x%llx; preserving explicit native target.",
                 static_cast<unsigned>(playable),key,static_cast<unsigned long long>(caller>=host ? caller-host : 0));logger(text);
         }
-        RuntimeActionContext call{&installedTarget, originalSpawnControl, component, playable};
+        RuntimeActionContext call{&installedTarget, {originalSpawnControl,originalSpawnControlWithRecallMode}, component, playable};
         DWORD interactionActor=0;
         if(divorceRoute && divorceRoute->key==key)std::memcpy(&interactionActor,divorceRoute->snapshot+4,4);
         if (!PreparePartnerDivorce(installedTarget, component, playable, key, interactionActor, invokeSinglePartner, &call)) {
@@ -448,15 +449,15 @@ void* __fastcall replacementLookup(void* component,std::uint16_t playable) {
         InterlockedCompareExchange(&enabled,0,0)!=0);
 }
 
-void* __fastcall replacementSpawnControl(void* component,void* result,bool spawn,std::uint16_t playable) {
+void* handleSpawnControl(void* component,void* result,bool spawn,std::uint16_t playable,PartnerSpawnCall original) {
     try {
         if(HasSelectedPartnerSummon() && !spawnRoute) {
             DWORD key=0;std::uint16_t character=0xffff;bool requestedSpawn=false;PartnerActionObservation action{};action.result=installedTarget.runtime.unavailableResult;
             if(ReadSelectedPartnerSummon(component,playable,key,character,&requestedSpawn) && spawn==requestedSpawn)
-                action=EvaluateSelectedPartnerAction(installedTarget,originalSpawnControl,component,playable,key,character,spawn);
+                action=EvaluateSelectedPartnerAction(installedTarget,original,component,playable,key,character,spawn);
             ReportSelectedPartnerSummon(action);if(result)std::memcpy(result,&action.result,sizeof(action.result));return result;
         }
-        return EvaluatePartnerSpawnAction(installedTarget,originalSpawnControl,component,result,spawn,playable,
+        return EvaluatePartnerSpawnAction(installedTarget,original,component,result,spawn,playable,
             InterlockedCompareExchange(&spawnAllEnabled,0,0)!=0);
     } catch (...) {
         // 部分动作可能已经执行，异常后不能再次运行整个原动作。
@@ -465,6 +466,12 @@ void* __fastcall replacementSpawnControl(void* component,void* result,bool spawn
         if(logger)logger("PARTNER ACTION BLOCKED: reconciliation could not complete; no blind retry.");
         return result;
     }
+}
+void* __fastcall replacementSpawnControl(void* component,void* result,bool spawn,std::uint16_t playable) {
+    return handleSpawnControl(component,result,spawn,playable,{originalSpawnControl});
+}
+void* __fastcall replacementSpawnControlWithRecallMode(void* component,void* result,bool spawn,std::uint16_t playable,BYTE recallMode) {
+    return handleSpawnControl(component,result,spawn,playable,{nullptr,originalSpawnControlWithRecallMode,recallMode});
 }
 
 void* __fastcall replacementPartnerRestore(void* component, DWORD* result) {
@@ -598,7 +605,7 @@ void* EvaluateLivingPartnerSelection(const MarriageCommitTarget& layout, LivingP
     return capture(selected);
 }
 
-PartnerActionObservation EvaluateSelectedPartnerAction(const MarriageCommitTarget& layout,PartnerSpawnControl original,
+PartnerActionObservation EvaluateSelectedPartnerAction(const MarriageCommitTarget& layout,PartnerSpawnCall original,
     void* component,std::uint16_t playable,DWORD key,std::uint16_t character,bool spawn) {
     PartnerActionObservation denied{};denied.result=layout.runtime.unavailableResult;unsigned count=0;std::uint16_t actual=0xffff;
     const auto record=marriedRecord(layout,component,playable,key,count);
@@ -607,7 +614,7 @@ PartnerActionObservation EvaluateSelectedPartnerAction(const MarriageCommitTarge
     return ReconcilePartnerAction(layout,component,playable,key,spawn,invokeSinglePartner,&call);
 }
 
-void* EvaluatePartnerSpawnAction(const MarriageCommitTarget& layout,PartnerSpawnControl original,
+void* EvaluatePartnerSpawnAction(const MarriageCommitTarget& layout,PartnerSpawnCall original,
     void* component,void* result,bool spawn,std::uint16_t playable,bool active) {
     if(!original)return result;
     if(!active || spawnRoute)return original(component,result,spawn,playable);
@@ -690,7 +697,10 @@ bool InstallMarriageCommitHook(HMODULE module, PluginLog writeLog, void* livingE
         {rt.divorceCurrent,reinterpret_cast<void*>(&replacementDivorceCurrent),reinterpret_cast<void**>(&originalDivorceCurrent)},
         {reinterpret_cast<void*>(rt.divorceByKey),reinterpret_cast<void*>(&replacementDivorceByKey),reinterpret_cast<void**>(&originalDivorceByKey)},
         {reinterpret_cast<void*>(rt.create),reinterpret_cast<void*>(&replacementPartnerCreate),reinterpret_cast<void**>(&originalPartnerCreate)},
-        {reinterpret_cast<void*>(installedTarget.spawnControl),reinterpret_cast<void*>(&replacementSpawnControl),reinterpret_cast<void**>(&originalSpawnControl)},
+        {installedTarget.spawnControl,installedTarget.spawnControlHasRecallMode ?
+            reinterpret_cast<void*>(&replacementSpawnControlWithRecallMode) : reinterpret_cast<void*>(&replacementSpawnControl),
+            installedTarget.spawnControlHasRecallMode ?
+            reinterpret_cast<void**>(&originalSpawnControlWithRecallMode) : reinterpret_cast<void**>(&originalSpawnControl)},
         {reinterpret_cast<void*>(rt.stepRequest),reinterpret_cast<void*>(&replacementStepRequest),reinterpret_cast<void**>(&originalStepRequest)},
         {reinterpret_cast<void*>(rt.resetRequest),reinterpret_cast<void*>(&replacementResetRequest),reinterpret_cast<void**>(&originalResetRequest)},
         {reinterpret_cast<void*>(rt.dialogueEndRequest),reinterpret_cast<void*>(&replacementDialogueEndRequest),reinterpret_cast<void**>(&originalDialogueEndRequest)}

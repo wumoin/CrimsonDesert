@@ -2,9 +2,9 @@
 
 为《红色沙漠》提供可配置的恋爱与婚姻条件覆盖，支持继续与其他对象结婚、管理已有伴侣，以及全员召唤 / 收回与读档同行恢复。Windows x64 ASI 插件。
 
-[下载 v0.1.6](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.6) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
+[下载 v0.1.7](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.7) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
 
-当前版本为 **v0.1.6 实验预发布版**，修复归家时已有伴侣在场导致其他伴侣未能自动召唤的问题。默认按 **F8** 打开管理，支持分别改名、伴侣美容选择和中文 / English 界面。
+当前版本为 **v0.1.7 实验预发布版**，适配游戏 **1.0.0.3840**，修复指定伴侣召唤闪退、窗口原名显示和归家补召唤。默认按 **F8** 打开管理，支持分别改名、伴侣美容选择和中文 / English 界面。
 
 从旧版本升级时，请退出游戏后替换 ASI，保留现有 INI。
 
@@ -78,7 +78,7 @@ Language=zh-CN
 
 - Windows x64，以及包含对应恋爱 / 婚姻系统的游戏内容。
 - 兼容的 x64 ASI Loader。本项目使用过 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) 的 x64 `winmm.dll`。
-- v0.1.6 发布检查使用游戏 EXE **1.0.0.3663**；v0.1.4 发布检查使用 1.0.0.3527 / Steam build 26423880。其他版本需要以实际定位日志为准。
+- 当前源码已在游戏 EXE **1.0.0.3840** 上验证选中伴侣请求、F8 改名、原名查询和归家补召唤入口的定位与启动。v0.1.6 发布检查使用 1.0.0.3663，v0.1.4 发布检查使用 1.0.0.3527 / Steam build 26423880。
 
 插件在启动时自动查找函数并检查结构。地址移动和部分虚表槽位变化可以自动处理；函数改名、逻辑或编译方式变化仍可能需要更新补丁。无法确认目标时停止对应功能，不强行写入未知位置。
 
@@ -86,11 +86,11 @@ Language=zh-CN
 
 ### 1. 下载发布文件
 
-打开 [v0.1.6 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.6)，下载附件：
+从 [v0.1.7 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.7) 下载所需附件。
 
-- [CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.6/CohabitationGateExperiment.asi)：插件。
-- [CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.6/CohabitationGateExperiment.ini)：首次安装使用的默认配置。
-- [winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.6/winmm.dll)：首次安装使用的 x64 ASI Loader，来自 Ultimate ASI Loader v10.0.2；已有兼容加载器可继续使用。
+- 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/CohabitationGateExperiment.asi)
+- 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/CohabitationGateExperiment.ini)
+- 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/winmm.dll)
 - 附件中的 `MinHook-LICENSE.txt` 和 `Ultimate-ASI-Loader-LICENSE.txt` 为第三方许可证，再分发时一并保留。
 
 

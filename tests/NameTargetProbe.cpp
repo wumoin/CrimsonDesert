@@ -50,7 +50,11 @@ int wmain(int argc,wchar_t** argv) {
         printf("Summon send RVA=%lx dispatch RVA=%lx playable-key offset=%x\n",summon.sendRva,summon.dispatchRva,summon.playableKeyOffset);
         printf("Recall leave RVA=%lx party offsets=%x/%x/%x/%x\n",summon.leavePartyRva,summon.partyComponentOffset,summon.partyActiveOffset,summon.partyGroupOffset,summon.partyLeaderOffset);
         const char* homeError=nullptr;const bool homeOk=FindHomePartnerTarget(module,marriage,summon,homeError);
-        printf("Home entry: %s (%s)\n",homeOk?"PASS":"UNAVAILABLE",homeError?homeError:"verified");
+        printf("Home entry: %s (%s), records=%x stride=%u\n",homeOk?"PASS":"UNAVAILABLE",homeError?homeError:"verified",
+            summon.homeRecordsOffset,summon.homeRecordStride);
+        if(summon.sendWithRecallMode && (!homeOk || summon.homeRecordStride!=12 || !ui.characterInfoFromTable || !ui.characterTableSlot)) {
+            puts("Current home layout or character-name table lookup was not verified.");ok=false;
+        }
         if(homeOk) {
             auto* callReturn=static_cast<BYTE*>(summon.homeEnterReturn);const BYTE old=callReturn[-15];callReturn[-15]^=0x01;
             PartnerSummonTarget changed=summon;const char* changedError=nullptr;
@@ -58,15 +62,18 @@ int wmain(int argc,wchar_t** argv) {
             callReturn[-15]=old;
             if(!FindHomePartnerTarget(module,marriage,changed,changedError)){puts("Restored home entry was incorrectly rejected.");ok=false;}
         }
-        printf("Character original name lookup RVA=%llx\n",ui.characterInfo ? reinterpret_cast<const BYTE*>(ui.characterInfo)-image : 0ull);
-        if(ui.characterInfo) {
-            auto* lookup=reinterpret_cast<BYTE*>(ui.characterInfo);const auto original=*lookup;*lookup=0xcc;
+        auto* lookup=ui.characterInfoFromTable ? reinterpret_cast<BYTE*>(ui.characterInfoFromTable) :
+            reinterpret_cast<BYTE*>(ui.characterInfo);
+        printf("Character original name lookup RVA=%llx\n",lookup ? lookup-image : 0ull);
+        if(lookup) {
+            const auto original=*lookup;*lookup=0xcc;
             BeautyUiTarget changedUi{};
-            if(!FindBeautyUiTarget(module,marriage,changedUi) || changedUi.characterInfo || changedUi.characters) {
+            if(!FindBeautyUiTarget(module,marriage,changedUi) || changedUi.characterInfo || changedUi.characterInfoFromTable || changedUi.characters) {
                 puts("Changed character name lookup ABI was not safely disabled.");ok=false;
             }
             *lookup=original;
-            if(!FindBeautyUiTarget(module,marriage,changedUi) || changedUi.characterInfo!=ui.characterInfo) {
+            if(!FindBeautyUiTarget(module,marriage,changedUi) || changedUi.characterInfo!=ui.characterInfo ||
+                changedUi.characterInfoFromTable!=ui.characterInfoFromTable || changedUi.characterTableSlot!=ui.characterTableSlot) {
                 puts("Restored character name lookup ABI was not accepted.");ok=false;
             }
         }
@@ -86,7 +93,7 @@ int wmain(int argc,wchar_t** argv) {
         *leave=leaveByte;
         if(!FindPartnerRecallTarget(module,marriage,changedRecall,error)){puts("Restored party leave ABI was incorrectly rejected.");ok=false;}
         // 发包字段宽度发生变化时关闭按钮，不在未知协议上发送选中请求。
-        auto* sender=reinterpret_cast<BYTE*>(summon.send);constexpr BYTE keyWidth[]={0x41,0xb8,4,0,0,0};
+        auto* sender=image+summon.sendRva;constexpr BYTE keyWidth[]={0x41,0xb8,4,0,0,0};
         const auto width=std::search(sender,sender+512,std::begin(keyWidth),std::end(keyWidth));
         if(width==sender+512){puts("Summon key-width fixture unavailable.");ok=false;}
         else {
@@ -94,6 +101,19 @@ int wmain(int argc,wchar_t** argv) {
             if(FindPartnerSummonTarget(module,marriage,altered,error)){puts("Changed summon ABI was incorrectly accepted.");ok=false;}
             width[2]=4;
             if(!FindPartnerSummonTarget(module,marriage,altered,error)){puts("Restored summon ABI was incorrectly rejected.");ok=false;}
+        }
+        if(summon.sendWithRecallMode) {
+            constexpr BYTE modeRead[]={0x48,0x8b,0x95,0xb0,0x7f,0,0};
+            const auto mode=std::search(sender,sender+384,std::begin(modeRead),std::end(modeRead));
+            if(!summon.dispatchWithRecallMode || !marriage.spawnControlHasRecallMode || mode==sender+384) {
+                puts("Fifth-argument fixture unavailable.");ok=false;
+            } else {
+                mode[3]^=1;
+                PartnerSummonTarget altered{};
+                if(FindPartnerSummonTarget(module,marriage,altered,error)){puts("Changed fifth-argument load was incorrectly accepted.");ok=false;}
+                mode[3]^=1;
+                if(!FindPartnerSummonTarget(module,marriage,altered,error)){puts("Restored fifth-argument load was incorrectly rejected.");ok=false;}
+            }
         }
         // 已核对赋值入口的 ABI 特征改变时，必须关闭名字功能。
         auto* assign=reinterpret_cast<BYTE*>(names.assign);const auto original=*assign;*assign=0xcc;

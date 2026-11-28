@@ -2,16 +2,23 @@
 #include "BeautyPicker.h"
 
 using NativePartnerSummonSend=void(__fastcall*)(void*,unsigned,const BYTE*,const DWORD*);
+using NativePartnerSummonSendWithRecallMode=void(__fastcall*)(void*,unsigned,const BYTE*,const DWORD*,const BYTE*);
 using NativePlayableInfo=const void*(__fastcall*)(void*,std::uint16_t);
 using NativePlayableInfoByPointer=const void*(__fastcall*)(const std::uint16_t*);
 using NativePartnerSummonDispatch=void(__fastcall*)(void*,void*,const BYTE*,const DWORD*);
+using NativePartnerSummonDispatchWithRecallMode=void(__fastcall*)(void*,void*,const BYTE*,const DWORD*,const BYTE*);
 using NativePartnerPartyLeave=void*(__fastcall*)(void*,DWORD*,bool,bool);
 using NativeHomePartnerAction=void(__fastcall*)(void*,void*,DWORD,bool);
 struct PartnerSummonTarget {
     NativePartnerSummonSend send=nullptr;
+    NativePartnerSummonSendWithRecallMode sendWithRecallMode=nullptr;
     NativePlayableInfo playableInfo=nullptr;
     NativePlayableInfoByPointer playableInfoByPointer=nullptr;
+    // 1.0.0.3840 的可操作角色资料查询需要一个运行时 manager 指针。
+    // 旧版本查询入口忽略该参数，因此为空时保留原调用方式。
+    void** playableInfoOwnerSlot=nullptr;
     NativePartnerSummonDispatch dispatch=nullptr;
+    NativePartnerSummonDispatchWithRecallMode dispatchWithRecallMode=nullptr;
     unsigned playableKeyOffset=0;
     DWORD sendRva=0,dispatchRva=0;
     NativePartnerPartyLeave leaveParty=nullptr;
@@ -20,6 +27,7 @@ struct PartnerSummonTarget {
     DWORD leavePartyRva=0;
     NativeHomePartnerAction homeAction=nullptr;
     void* homeEnterReturn=nullptr;
+    unsigned homeRecordsOffset=0,homeRecordStride=0;
 };
 bool FindPartnerSummonTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerSummonTarget& target,const char*& error);
 bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerSummonTarget& target,const char*& error);

@@ -19,6 +19,9 @@ bool spawnAllActive=true,homeOriginalSends=false;
 bool selectedSpawn=true;
 unsigned sends=0,nativeCalls=0,selectedCalls=0,normalCalls=0;
 BYTE sentToken=0;DWORD sentRole=0,selectedKey=0;std::uint16_t selectedCharacter=0;
+BYTE sentRecallMode=0;
+const BYTE* dispatchedRecallMode=nullptr;
+void* infoOwner=nullptr;
 template<class T>void put(void* at,unsigned offset,T value){std::memcpy(static_cast<BYTE*>(at)+offset,&value,sizeof(value));}
 void* __fastcall fakeLeave(void* party,DWORD* result,bool first,bool second) {
     CHECK(party==followerParty && !first && !second);++leaves;*result=leaveResult;
@@ -26,15 +29,23 @@ void* __fastcall fakeLeave(void* party,DWORD* result,bool first,bool second) {
     if(!leaveResult && leaveAlsoRecalls){partners[0].actorId=0;liveActors.clear();put<void*>(followerComponents,0x108,nullptr);}
     return result;
 }
-const void* __fastcall fakeInfo(void*,std::uint16_t playable){CHECK(playable==context.playable);return info;}
+const void* __fastcall fakeInfo(void* owner,std::uint16_t playable){CHECK(owner==infoOwner && playable==context.playable);return info;}
 const void* __fastcall fakeInfoByPointer(const std::uint16_t* playable){CHECK(playable && *playable==context.playable);return info;}
 void __fastcall fakeSend(void* owner,unsigned,const BYTE* value,const DWORD* playable) {
     CHECK(owner==clientOwner);CHECK(!HasSelectedPartnerSummon());CHECK(*value>=0x80 || *value==1);
     if(throwSend)throw 1;
     ++sends;sentToken=*value;sentRole=*playable;
 }
+void __fastcall fakeSendWithRecallMode(void* owner,unsigned flags,const BYTE* value,const DWORD* playable,const BYTE* mode) {
+    CHECK(mode && *mode==1);
+    sentRecallMode=*mode;
+    fakeSend(owner,flags,value,playable);
+}
 void __fastcall fakeHomeAction(void*,void* owner,DWORD,bool) {
-    if(homeOriginalSends){const BYTE action=1;const DWORD role=444;observeSend(owner,0,&action,&role);}
+    if(!homeOriginalSends)return;
+    const BYTE action=1,mode=1;const DWORD role=444;
+    if(originalSendWithRecallMode)observeSendWithRecallMode(owner,0,&action,&role,&mode);
+    else observeSend(owner,0,&action,&role);
 }
 void __fastcall fakeNative(void*,void* raw,const BYTE* value,const DWORD*) {
     ++nativeCalls;
@@ -50,6 +61,10 @@ void __fastcall fakeNative(void*,void* raw,const BYTE* value,const DWORD*) {
     ++selectedCalls;selectedKey=key;selectedCharacter=character;
     PartnerActionObservation observation;observation.result=0;observation.before=spawn?0:1;observation.after=spawn?1:0;observation.verified=true;
     ReportSelectedPartnerSummon(observation);
+}
+void __fastcall fakeNativeWithRecallMode(void* self,void* raw,const BYTE* value,const DWORD* role,const BYTE* mode) {
+    CHECK(mode && mode==dispatchedRecallMode);
+    fakeNative(self,raw,value,role);
 }
 void deliver(BYTE token,DWORD role,void* owner=serverOwner) {
     std::thread([=]{void* requestOwner=owner;dispatch(nullptr,&requestOwner,&token,&role);CHECK(!HasSelectedPartnerSummon());}).join();
@@ -96,6 +111,38 @@ void testContextAndFailures(bool spawn) {
     deliver(sentToken,sentRole);CHECK(selectedCalls==selected && !IsPartnerSummonBusy());reachControl=true;
     puts("PASS: stale role/partner, unavailable interface, invalid character key, timeout, disabled feature, send failure and native preflight rejection do not fall back to another partner.");
 }
+void testRecallModeArguments() {
+    native.send=nullptr;
+    native.sendWithRecallMode=fakeSendWithRecallMode;
+    native.playableInfoOwnerSlot=&infoOwner;
+    originalDispatchWithRecallMode=fakeNativeWithRecallMode;
+    const auto priorSends=sends;
+    CHECK(!RequestPartnerSummon(context,partners[0]) && sends==priorSends);
+    infoOwner=info;
+    for(const bool spawn:{true,false}) {
+        const auto priorSelected=selectedCalls;
+        CHECK(RequestPartnerSummon(context,partners[0],spawn));
+        CHECK(sentRecallMode==1);
+        void* owner=serverOwner;
+        const BYTE mode=sentRecallMode;
+        dispatchedRecallMode=&mode;
+        dispatchWithRecallMode(nullptr,&owner,&sentToken,&sentRole,&mode);
+        CHECK(selectedCalls==priorSelected+1 && selectedSpawn==spawn && !IsPartnerSummonBusy());
+        BYTE ordinary=spawn?1:0;
+        const BYTE ordinaryMode=0;
+        dispatchedRecallMode=&ordinaryMode;
+        const auto priorOrdinary=normalCalls;
+        dispatchWithRecallMode(nullptr,&owner,&ordinary,&sentRole,&ordinaryMode);
+        CHECK(normalCalls==priorOrdinary+1);
+    }
+    infoOwner=nullptr;
+    native.playableInfoOwnerSlot=nullptr;
+    native.sendWithRecallMode=nullptr;
+    native.send=fakeSend;
+    originalDispatchWithRecallMode=nullptr;
+    dispatchedRecallMode=nullptr;
+    puts("PASS: current sender supplies the fifth argument and dispatch preserves it for selected and ordinary actions.");
+}
 void testPrepareRecall() {
     const auto saved=partners;Selection active;active.owner=serverOwner;active.request.playable=3;active.request.key=100;active.request.character=50;active.request.spawn=false;selection=&active;
     const DWORD actorId=0xb0100099;
@@ -131,6 +178,36 @@ bool FindHomePartnerTarget(HMODULE,const MarriageCommitTarget&,PartnerSummonTarg
 bool FindPartnerRecallTarget(HMODULE,const MarriageCommitTarget&,PartnerSummonTarget&,const char*&){return false;}
 bool IsPartnerSpawnAllEnabled(){return spawnAllActive;}
 bool CollectPartnerActors(const MarriageCommitTarget&,void*,std::uint16_t,std::vector<PartnerActor>& actors){actors=liveActors;return actorsAvailable;}
+void testHomeSupplement(bool withRecallMode) {
+    BYTE clientComponents[0x200]{},clientContents[0x200]{},houseRecords[96]{};
+    layout.runtime.contentsComponentOffset=0x168;
+    put<void*>(clientOwner,0x68,clientComponents);put<void*>(clientComponents,0x168,clientContents);
+    void* oldComponent=context.component;context.component=clientContents;put<void*>(clientContents,8,clientOwner);
+    native.homeRecordsOffset=withRecallMode?0x168:0x148;
+    native.homeRecordStride=withRecallMode?12:48;
+    auto* houseRecord=houseRecords+native.homeRecordStride;
+    put<void*>(clientContents,native.homeRecordsOffset,houseRecords);
+    put<DWORD>(clientContents,native.homeRecordsOffset+8,2);
+    put<DWORD>(houseRecord,0,10);put<std::uint16_t>(houseRecord,8,context.playable);
+    originalSend=withRecallMode?nullptr:fakeSend;
+    originalSendWithRecallMode=withRecallMode?fakeSendWithRecallMode:nullptr;
+    partners={{100,50,123},{200,60,0}};lastHomeSend=0;sentRecallMode=0;
+    const auto homeSends=sends;
+    CHECK(!tryHomeSupplement(clientOwner,11));spawnAllActive=false;CHECK(!tryHomeSupplement(clientOwner,10));spawnAllActive=true;
+    put<std::uint16_t>(houseRecord,8,0);CHECK(!tryHomeSupplement(clientOwner,10));put<std::uint16_t>(houseRecord,8,context.playable);
+    CHECK(tryHomeSupplement(clientOwner,10));CHECK(sends==homeSends+1 && sentToken==1 && sentRole==444);
+    CHECK(sentRecallMode==(withRecallMode?1:0));
+    CHECK(!tryHomeSupplement(clientOwner,10));lastHomeSend=0;
+    partners[1].actorId=456;CHECK(!tryHomeSupplement(clientOwner,10));
+    partners[0].actorId=0;partners[1].actorId=0;CHECK(!tryHomeSupplement(clientOwner,10));
+    partners[0].actorId=123;originalHomeAction=fakeHomeAction;
+    const auto scopedSends=sends;homeOriginalSends=true;handleHomeAction(nullptr,clientOwner,10,true,true);
+    CHECK(sends==scopedSends+1);
+    homeOriginalSends=false;handleHomeAction(nullptr,clientOwner,10,false,true);handleHomeAction(nullptr,clientOwner,10,true,false);
+    CHECK(sends==scopedSends+1);
+    handleHomeAction(nullptr,clientOwner,10,true,true);CHECK(sends==scopedSends+2);
+    context.component=oldComponent;originalSend=nullptr;originalSendWithRecallMode=nullptr;
+}
 int main() {
     layout.runtime.actorIdOffset=0x60;
     layout.npcKeyOffsets[0]=0x68;
@@ -145,28 +222,11 @@ int main() {
     CHECK(RequestPartnerSummon(context,partners[0]));deliver(sentToken,sentRole);
     CHECK(selectedCalls==priorSelected+1 && selectedKey==100 && sentRole==444);
     native.playableInfoByPointer=nullptr;native.playableInfo=fakeInfo;
+    testRecallModeArguments();
     testContextAndFailures(true);testContextAndFailures(false);
     testPrepareRecall();
-    // 仅住宅和主角匹配、既有在场又有缺席时补发一次普通召唤。
-    BYTE clientComponents[0x200]{},clientContents[0x200]{},houseRecord[48]{};
-    put<void*>(clientOwner,0x68,clientComponents);put<void*>(clientComponents,0x168,clientContents);
-    void* oldComponent=context.component;context.component=clientContents;put<void*>(clientContents,8,clientOwner);
-    put<void*>(clientContents,0x148,houseRecord);put<DWORD>(clientContents,0x150,1);put<DWORD>(houseRecord,0,10);put<std::uint16_t>(houseRecord,8,context.playable);
-    originalSend=fakeSend;partners={{100,50,123},{200,60,0}};lastHomeSend=0;
-    const auto homeSends=sends;
-    CHECK(!tryHomeSupplement(clientOwner,11));spawnAllActive=false;CHECK(!tryHomeSupplement(clientOwner,10));spawnAllActive=true;
-    put<std::uint16_t>(houseRecord,8,0);CHECK(!tryHomeSupplement(clientOwner,10));put<std::uint16_t>(houseRecord,8,context.playable);
-    CHECK(tryHomeSupplement(clientOwner,10));CHECK(sends==homeSends+1 && sentToken==1 && sentRole==444);
-    CHECK(!tryHomeSupplement(clientOwner,10));lastHomeSend=0;
-    partners[1].actorId=456;CHECK(!tryHomeSupplement(clientOwner,10));
-    partners[0].actorId=0;partners[1].actorId=0;CHECK(!tryHomeSupplement(clientOwner,10));
-    partners[0].actorId=123;originalHomeAction=fakeHomeAction;
-    const auto scopedSends=sends;homeOriginalSends=true;handleHomeAction(nullptr,clientOwner,10,true,true);
-    CHECK(sends==scopedSends+1);
-    homeOriginalSends=false;handleHomeAction(nullptr,clientOwner,10,false,true);handleHomeAction(nullptr,clientOwner,10,true,false);
-    CHECK(sends==scopedSends+1);
-    handleHomeAction(nullptr,clientOwner,10,true,true);CHECK(sends==scopedSends+2);
-    context.component=oldComponent;originalSend=nullptr;
-    puts("PASS: home supplement is limited to a verified home entry with missing partners; native requests are not duplicated.");
+    testHomeSupplement(false);
+    testHomeSupplement(true);
+    puts("PASS: both house layouts and sender signatures preserve native requests and supplement only verified home entries.");
     puts("All partner summon bridge tests passed.");return 0;
 }

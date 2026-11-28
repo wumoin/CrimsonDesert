@@ -11,7 +11,9 @@ constexpr ULONGLONG requestLifetime=10000,tokenQuarantine=60000;
 PartnerSummonTarget native{};
 MarriageCommitTarget layout{};
 NativePartnerSummonDispatch originalDispatch=nullptr;
+NativePartnerSummonDispatchWithRecallMode originalDispatchWithRecallMode=nullptr;
 NativePartnerSummonSend originalSend=nullptr;
+NativePartnerSummonSendWithRecallMode originalSendWithRecallMode=nullptr;
 NativeHomePartnerAction originalHomeAction=nullptr;
 PluginLog logger=nullptr;
 std::atomic<bool> ready{false},enabled{false};
@@ -40,21 +42,36 @@ bool read(void* out,const void* at,std::size_t size) {
 template<class T> bool field(const void* at,unsigned offset,T& value) {
     return at && offset<=4096 && read(&value,static_cast<const BYTE*>(at)+offset,sizeof(value));
 }
+const void* playableInfo(const PartnerSummonTarget& target,std::uint16_t playable) {
+    if(target.playableInfoByPointer)return target.playableInfoByPointer(&playable);
+    if(!target.playableInfo)return nullptr;
+    void* owner=nullptr;
+    if(target.playableInfoOwnerSlot && (!read(&owner,target.playableInfoOwnerSlot,sizeof(owner)) || !owner))return nullptr;
+    return target.playableInfo(owner,playable);
+}
 void __fastcall observeSend(void* owner,unsigned flags,const BYTE* spawn,const DWORD* playableKey) {
     if(homeSendScope)homeSendScope->sent=true;
     originalSend(owner,flags,spawn,playableKey);
 }
+void __fastcall observeSendWithRecallMode(void* owner,unsigned flags,const BYTE* spawn,const DWORD* playableKey,const BYTE* recallMode) {
+    if(homeSendScope)homeSendScope->sent=true;
+    originalSendWithRecallMode(owner,flags,spawn,playableKey,recallMode);
+}
 bool tryHomeSupplement(void* owner,DWORD houseKey) {
-    if(!owner || !ready || !enabled || !IsPartnerSpawnAllEnabled() || !originalSend)return false;
+    if(!owner || !ready || !enabled || !IsPartnerSpawnAllEnabled() ||
+        (!originalSend && !originalSendWithRecallMode) || !native.homeRecordsOffset || !native.homeRecordStride)return false;
     PartnerUiContext context{};std::vector<BeautyPartnerOption> partners;void* actualOwner=nullptr;
     if(!ReadPartnerUiContext(context) || !field(context.component,8,actualOwner) || actualOwner!=owner ||
         !ReadBeautyPartners(context.component,context.playable,partners) || partners.size()<2 || partners.size()>4096)return false;
     // 字段布局由 FindHomePartnerTarget 中的原生住宅入口特征核对。
     void* components=nullptr;void* contents=nullptr;void* houses=nullptr;DWORD count=0;unsigned matches=0;
-    if(!field(owner,0x68,components) || !field(components,0x168,contents) || contents!=context.component ||
-        !field(contents,0x148,houses) || !field(contents,0x150,count) || !houses || !count || count>4096)return false;
+    if(!field(owner,layout.npcKeyOffsets[0],components) ||
+        !field(components,layout.runtime.contentsComponentOffset,contents) || contents!=context.component ||
+        !field(contents,native.homeRecordsOffset,houses) || !field(contents,native.homeRecordsOffset+8,count) ||
+        !houses || !count || count>4096)return false;
     for(DWORD i=0;i<count;++i) {
-        DWORD key=0;std::uint16_t role=0xffff;const auto record=static_cast<const BYTE*>(houses)+static_cast<std::size_t>(i)*48;
+        DWORD key=0;std::uint16_t role=0xffff;
+        const auto record=static_cast<const BYTE*>(houses)+static_cast<std::size_t>(i)*native.homeRecordStride;
         if(!field(record,0,key) || !field(record,8,role))return false;
         if(key==houseKey && role==context.playable)++matches;
     }
@@ -62,13 +79,14 @@ bool tryHomeSupplement(void* owner,DWORD houseKey) {
     bool present=false,missing=false;
     for(const auto& partner:partners){if(!partner.key || partner.character==0xffff)return false;if(partner.actorId)present=true;else missing=true;}
     if(!present || !missing)return false;
-    const auto info=native.playableInfoByPointer ? native.playableInfoByPointer(&context.playable) :
-        (native.playableInfo ? native.playableInfo(nullptr,context.playable) : nullptr);
+    const auto info=playableInfo(native,context.playable);
     DWORD playableKey=0;if(!field(info,native.playableKeyOffset,playableKey) || !playableKey || playableKey==MAXDWORD)return false;
     PartnerUiContext after{};if(!ReadPartnerUiContext(after) || after.actor!=context.actor || after.component!=context.component || after.playable!=context.playable)return false;
     auto previous=lastHomeSend.load();const auto now=GetTickCount64();
     if((previous && now-previous<2000) || !lastHomeSend.compare_exchange_strong(previous,now?now:1))return false;
-    const BYTE spawn=1;originalSend(owner,0,&spawn,&playableKey);
+    const BYTE spawn=1,recallMode=1;
+    if(originalSendWithRecallMode)originalSendWithRecallMode(owner,0,&spawn,&playableKey,&recallMode);
+    else originalSend(owner,0,&spawn,&playableKey);
     if(logger)logger("PARTNER HOME SUPPLEMENT: native home entry suppressed its request; sent one ordinary spawn request for missing partners.");
     return true;
 }
@@ -91,10 +109,14 @@ void logRequest(const char* action,const Request& request) {
     char line[256];sprintf_s(line,"PARTNER MANAGER SUMMON %s: id=%llu owner=0x%08lx playable=%u key=%lu character=%u spawn=%d token=%u",
         action,request.id,request.ownerId,static_cast<unsigned>(request.playable),request.key,static_cast<unsigned>(request.character),request.spawn,static_cast<unsigned>(request.token));logger(line);
 }
-void __fastcall dispatch(void* self,void* context,const BYTE* spawn,const DWORD* playableKey) {
+void handleDispatch(void* self,void* context,const BYTE* spawn,const DWORD* playableKey,const BYTE* recallMode) {
+    const auto callOriginal=[&](const BYTE* action) {
+        if(originalDispatchWithRecallMode)originalDispatchWithRecallMode(self,context,action,playableKey,recallMode);
+        else originalDispatch(self,context,action,playableKey);
+    };
     BYTE value=0;
-    if(!read(&value,spawn,sizeof(value)) || value<0x80){originalDispatch(self,context,spawn,playableKey);return;}
-    // 原版请求只序列化 1 字节动作和 4 字节角色键。已验证的原生读写器按原字节复制；
+    if(!read(&value,spawn,sizeof(value)) || value<0x80){callOriginal(spawn);return;}
+    // 原版读写器按原字节复制动作。保留角色键和新版请求的收回模式。
     // 保留高位动作字节用于关联本插件的短期选择，进入原版业务函数前恢复为规范的 0/1。
     // 因此普通 0/1 请求不会误用窗口选择，迟到或未知令牌也不会回退为另一位伴侣。
     Request request;void* owner=nullptr;DWORD ownerId=0,characterKey=0;bool accepted=false;
@@ -115,10 +137,16 @@ void __fastcall dispatch(void* self,void* context,const BYTE* spawn,const DWORD*
     Selection active{request,owner,false};
     struct Scope {Selection* previous;explicit Scope(Selection& value):previous(selection){selection=&value;}~Scope(){selection=previous;}} scope(active);
     const BYTE canonicalSpawn=request.spawn?1:0;
-    try {originalDispatch(self,context,&canonicalSpawn,playableKey);}
+    try {callOriginal(&canonicalSpawn);}
     catch(...) {if(logger)logger("PARTNER MANAGER SUMMON BLOCKED: native dispatch interrupted; no retry.");}
     if(!active.consumed)logRequest("NOT EXECUTED",request);
     {Lock lock;if(pending.id==request.id){pending.processing=false;pending.queued=false;}}
+}
+void __fastcall dispatch(void* self,void* context,const BYTE* spawn,const DWORD* playableKey) {
+    handleDispatch(self,context,spawn,playableKey,nullptr);
+}
+void __fastcall dispatchWithRecallMode(void* self,void* context,const BYTE* spawn,const DWORD* playableKey,const BYTE* recallMode) {
+    handleDispatch(self,context,spawn,playableKey,recallMode);
 }
 }
 
@@ -133,23 +161,31 @@ bool InstallPartnerSummon(HMODULE module,const MarriageCommitTarget& marriage,Pl
         char line[224];sprintf_s(line,"PARTNER MANAGER RECALL READY: leaveRVA=0x%08lx party=0x%x active=0x%x group=0x%x leader=0x%x; native follower detach before selected recall.",
             native.leavePartyRva,native.partyComponentOffset,native.partyActiveOffset,native.partyGroupOffset,native.partyLeaderOffset);logger(line);
     }
-    auto status=MH_CreateHook(reinterpret_cast<void*>(native.dispatch),reinterpret_cast<void*>(&dispatch),reinterpret_cast<void**>(&originalDispatch));
-    if(status==MH_OK){status=MH_EnableHook(reinterpret_cast<void*>(native.dispatch));if(status!=MH_OK)MH_RemoveHook(reinterpret_cast<void*>(native.dispatch));}
+    const auto dispatchTarget = native.dispatchWithRecallMode ?
+        reinterpret_cast<void*>(native.dispatchWithRecallMode) : reinterpret_cast<void*>(native.dispatch);
+    auto status = native.dispatchWithRecallMode ?
+        MH_CreateHook(dispatchTarget,reinterpret_cast<void*>(&dispatchWithRecallMode),reinterpret_cast<void**>(&originalDispatchWithRecallMode)) :
+        MH_CreateHook(dispatchTarget,reinterpret_cast<void*>(&dispatch),reinterpret_cast<void**>(&originalDispatch));
+    if(status==MH_OK){status=MH_EnableHook(dispatchTarget);if(status!=MH_OK)MH_RemoveHook(dispatchTarget);}
     ready=status==MH_OK;
     if(logger){char line[224];sprintf_s(line,"PARTNER MANAGER SUMMON HOOK: status=%s sendRVA=0x%08lx dispatchRVA=0x%08lx; native client request and server-thread selected-partner action.",MH_StatusToString(status),native.sendRva,native.dispatchRva);logger(line);}
     if(ready && FindHomePartnerTarget(module,marriage,native,error)) {
-        auto homeStatus=MH_CreateHook(reinterpret_cast<void*>(native.send),reinterpret_cast<void*>(&observeSend),reinterpret_cast<void**>(&originalSend));
+        const auto sendTarget=native.sendWithRecallMode ?
+            reinterpret_cast<void*>(native.sendWithRecallMode) : reinterpret_cast<void*>(native.send);
+        auto homeStatus=native.sendWithRecallMode ?
+            MH_CreateHook(sendTarget,reinterpret_cast<void*>(&observeSendWithRecallMode),reinterpret_cast<void**>(&originalSendWithRecallMode)) :
+            MH_CreateHook(sendTarget,reinterpret_cast<void*>(&observeSend),reinterpret_cast<void**>(&originalSend));
         if(homeStatus==MH_OK) {
             homeStatus=MH_CreateHook(reinterpret_cast<void*>(native.homeAction),reinterpret_cast<void*>(&homeAction),reinterpret_cast<void**>(&originalHomeAction));
             if(homeStatus==MH_OK) {
-                homeStatus=MH_QueueEnableHook(reinterpret_cast<void*>(native.send));
+                homeStatus=MH_QueueEnableHook(sendTarget);
                 if(homeStatus==MH_OK)homeStatus=MH_QueueEnableHook(reinterpret_cast<void*>(native.homeAction));
                 if(homeStatus==MH_OK)homeStatus=MH_ApplyQueued();
                 if(homeStatus!=MH_OK){MH_DisableHook(reinterpret_cast<void*>(native.homeAction));MH_RemoveHook(reinterpret_cast<void*>(native.homeAction));}
             }
-            if(homeStatus!=MH_OK){MH_DisableHook(reinterpret_cast<void*>(native.send));MH_RemoveHook(reinterpret_cast<void*>(native.send));}
+            if(homeStatus!=MH_OK){MH_DisableHook(sendTarget);MH_RemoveHook(sendTarget);}
         }
-        if(homeStatus!=MH_OK){originalSend=nullptr;originalHomeAction=nullptr;}
+        if(homeStatus!=MH_OK){originalSend=nullptr;originalSendWithRecallMode=nullptr;originalHomeAction=nullptr;}
         if(logger){char line[160];sprintf_s(line,"PARTNER HOME HOOK: status=%s; native residence entry and normal request only.",MH_StatusToString(homeStatus));logger(line);}
     } else if(ready && logger)logger("PARTNER HOME UNAVAILABLE: native residence entry not verified.");
     return ready;
@@ -169,8 +205,7 @@ bool RequestPartnerSummon(const PartnerUiContext& context,const BeautyPartnerOpt
     void* owner=nullptr;DWORD ownerId=0,actorId=0,playableKey=0;
     if(!field(current.component,8,owner) || !field(owner,layout.runtime.actorIdOffset,ownerId) || !ownerId ||
         !field(current.actor,layout.runtime.actorIdOffset,actorId) || !actorId)return false;
-    const auto info=native.playableInfoByPointer ? native.playableInfoByPointer(&current.playable) :
-        (native.playableInfo ? native.playableInfo(nullptr,current.playable) : nullptr);
+    const auto info=playableInfo(native,current.playable);
     if(!field(info,native.playableKeyOffset,playableKey) || !playableKey || playableKey==MAXDWORD)return false;
     PartnerUiContext after{};
     if(!ReadPartnerUiContext(after) || after.actor!=current.actor || after.component!=current.component || after.playable!=current.playable ||
@@ -193,7 +228,12 @@ bool RequestPartnerSummon(const PartnerUiContext& context,const BeautyPartnerOpt
     }
     logRequest("REQUEST",request);
     // 这里只调用原生客户端发包函数；不在 Windows 窗口线程调用服务端召唤控制器。
-    try {native.send(owner,0,&request.token,&request.playableKey);}
+    try {
+        // 直接交互的原版调用给第五个参数传入值为 1 的字节地址。
+        const BYTE recallMode=1;
+        if(native.sendWithRecallMode)native.sendWithRecallMode(owner,0,&request.token,&request.playableKey,&recallMode);
+        else native.send(owner,0,&request.token,&request.playableKey);
+    }
     catch(...) {Lock lock;if(pending.id==request.id)pending.queued=false;return false;}
     return true;
 }

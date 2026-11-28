@@ -9,13 +9,27 @@ unsigned nativeEditorCalls=0;
 BYTE fakeCharacterInfo[0x120]{};void* fakeNameObject[1]{};void* fakeNameVtable[2]{};std::uint16_t lookedUpCharacter=0;
 const char* __fastcall fakeLocalizedName(void*,bool){return "\xe6\xb5\x8b\xe8\xaf\x95\xe5\x90\x8d\xe5\xad\x97";}
 void* __fastcall fakeCharacterLookup(const std::uint16_t* id){lookedUpCharacter=*id;return fakeCharacterInfo;}
+void* __fastcall fakeTableLookup(void* table,unsigned id) {
+    assert(table==fakeCharacterInfo && id<0xffff);
+    lookedUpCharacter=static_cast<std::uint16_t>(id);
+    return table;
+}
 void testCharacterNameLookup() {
     const auto previous=ui;ui={};ui.characterInfo=fakeCharacterLookup;ui.nameOffset=0x110;
     fakeNameVtable[1]=reinterpret_cast<void*>(&fakeLocalizedName);fakeNameObject[0]=fakeNameVtable;
     void* name=fakeNameObject;std::memcpy(fakeCharacterInfo+0x110,&name,sizeof(name));
     assert(ReadPartnerOriginalName({435,3006,0},0)==L"测试名字" && lookedUpCharacter==3006);
-    assert(ReadPartnerOriginalName({435,0xffff,0},0)==std::wstring(UiString(UiText::PartnerFallbackPrefix))+L"1");
-    ui=previous;puts("PASS: character id pointer lookup returns the localized original name and rejects invalid id.");
+    const auto fallback=std::wstring(UiString(UiText::PartnerFallbackPrefix))+L"1";
+    assert(ReadPartnerOriginalName({435,0xffff,0},0)==fallback);
+    void* table=fakeCharacterInfo;
+    ui.characterInfo=nullptr;
+    ui.characterInfoFromTable=fakeTableLookup;
+    ui.characterTableSlot=&table;
+    assert(ReadPartnerOriginalName({435,3007,0},0)==L"测试名字" && lookedUpCharacter==3007);
+    assert(ReadPartnerOriginalName({435,0xffff,0},0)==fallback && lookedUpCharacter==3007);
+    table=nullptr;
+    assert(ReadPartnerOriginalName({435,3008,0},0)==fallback && lookedUpCharacter==3007);
+    ui=previous;puts("PASS: pointer and table lookups return the localized name; invalid IDs and a missing table use the fallback.");
 }
 void testPlayerContext() {
     const auto previousUi=ui;const auto previousMarriage=marriage;

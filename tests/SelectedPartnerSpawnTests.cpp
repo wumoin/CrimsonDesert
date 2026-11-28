@@ -14,6 +14,7 @@ bool manualScope=true,manualSpawn=true;DWORD manualKey=200,nativeResult=0;std::u
 PartnerActionObservation lastReport;
 unsigned creations=0;bool lastParty=false;
 unsigned preparations=0;DWORD preparationResult=0;bool preparationAlready=false;
+std::vector<BYTE> recallModes;
 void* __fastcall fakeCreate(void*,DWORD* result,std::uint16_t,DWORD*,const DWORD*,bool party){++creations;lastParty=party;*result=0;return result;}
 void* __fastcall fakeLookup(void*,std::uint16_t playable) {
     for(auto& row:rows){std::uint16_t owner=0;std::memcpy(&owner,row.data()+0xa,2);if(owner==playable && row[0xe]==2)return row.data();}return nullptr;
@@ -21,6 +22,10 @@ void* __fastcall fakeLookup(void*,std::uint16_t playable) {
 void* __fastcall fakeSpawn(void* contents,void* result,bool spawn,std::uint16_t playable) {
     const auto selected=replacementLookup(contents,playable);CHECK(selected);
     DWORD key=0;std::memcpy(&key,selected,4);actions.push_back(key);actionKinds.push_back(spawn);*static_cast<DWORD*>(result)=nativeResult;return result;
+}
+void* __fastcall fakeSpawnWithRecallMode(void* contents,void* result,bool spawn,std::uint16_t playable,BYTE recallMode) {
+    recallModes.push_back(recallMode);
+    return fakeSpawn(contents,result,spawn,playable);
 }
 }
 PartnerActionObservation ReconcilePartnerAction(const MarriageCommitTarget&,void*,std::uint16_t,DWORD key,bool spawn,PartnerActionInvoker invoke,void* context) {
@@ -47,9 +52,9 @@ int main() {
     CHECK(configuredPartnerKey==100 && rows==before); // 全员开关/全局偏好不能抢走窗口选中的对象。
     const auto count=reconciles;
     for(const bool spawn:{false,true}) {
-        CHECK(EvaluateSelectedPartnerAction(installedTarget,fakeSpawn,component.data(),0,200,999,spawn).result==MAXDWORD);
-        CHECK(EvaluateSelectedPartnerAction(installedTarget,fakeSpawn,component.data(),3,200,60,spawn).result==MAXDWORD);
-        CHECK(EvaluateSelectedPartnerAction(installedTarget,fakeSpawn,component.data(),0,999,60,spawn).result==MAXDWORD);
+        CHECK(EvaluateSelectedPartnerAction(installedTarget,{fakeSpawn},component.data(),0,200,999,spawn).result==MAXDWORD);
+        CHECK(EvaluateSelectedPartnerAction(installedTarget,{fakeSpawn},component.data(),3,200,60,spawn).result==MAXDWORD);
+        CHECK(EvaluateSelectedPartnerAction(installedTarget,{fakeSpawn},component.data(),0,999,60,spawn).result==MAXDWORD);
     }
     CHECK(reconciles==count && rows==before);
     replacementSpawnControl(component.data(),&result,false,0);CHECK(result==MAXDWORD && reconciles==count);
@@ -69,11 +74,21 @@ int main() {
     replacementSpawnControl(component.data(),&result,false,0);CHECK(result==0x5678 && actions.size()==actionCount && !lastReport.verified);
     preparationResult=0;preparationAlready=true;
     replacementSpawnControl(component.data(),&result,false,0);CHECK(!result && actions.size()==actionCount);preparationAlready=false;
-    manualScope=false;actions.clear();actionKinds.clear();EvaluatePartnerSpawnAction(installedTarget,fakeSpawn,component.data(),&result,true,0,true);
+    manualScope=false;actions.clear();actionKinds.clear();EvaluatePartnerSpawnAction(installedTarget,{fakeSpawn},component.data(),&result,true,0,true);
     CHECK(actions==std::vector<DWORD>({100,200}) && actionKinds==std::vector<bool>({true,true}) && configuredPartnerKey==100 && rows==before);
-    actions.clear();actionKinds.clear();EvaluatePartnerSpawnAction(installedTarget,fakeSpawn,component.data(),&result,false,0,true);
+    actions.clear();actionKinds.clear();EvaluatePartnerSpawnAction(installedTarget,{fakeSpawn},component.data(),&result,false,0,true);
     CHECK(actions==std::vector<DWORD>({100,200}) && actionKinds==std::vector<bool>({false,false}) && rows==before);
     replacementPartnerCreate(component.data(),&result,0,&actorId,&key,false);CHECK(!result && creations==2 && !lastParty);
+    originalSpawnControlWithRecallMode=fakeSpawnWithRecallMode;
+    actions.clear();
+    replacementSpawnControlWithRecallMode(component.data(),&result,false,0,0);
+    CHECK(!result && actions==std::vector<DWORD>({100,200}) && recallModes==std::vector<BYTE>({0,0}));
+    manualScope=true;actions.clear();recallModes.clear();
+    replacementSpawnControlWithRecallMode(component.data(),&result,false,0,1);
+    CHECK(!result && actions==std::vector<DWORD>({200}) && recallModes==std::vector<BYTE>({1}));
+    spawnAllEnabled=0;manualScope=false;actions.clear();recallModes.clear();
+    replacementSpawnControlWithRecallMode(component.data(),&result,false,0,1);
+    CHECK(!result && actions.size()==1 && recallModes==std::vector<BYTE>({1}));
     puts("PASS: selected summon/recall ignores all-partner mode and another preference; recall never creates, action mismatch/invalid target rejected, native failure retained, ordinary all-partner actions unchanged.");
     return 0;
 }

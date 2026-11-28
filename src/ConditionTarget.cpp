@@ -547,22 +547,26 @@ void findPartnerSpawnControl(const Image& image,MarriageCommitTarget& target) {
             std::int32_t relative=0;std::memcpy(&relative,p+1,4);
             if(static_cast<std::int64_t>(at-1)+5+relative!=target.lookupRva)continue;
             DWORD begin=0,length=0;if(!image.functionRange(at-1,begin,length))continue;
-            bool arguments=false,record=false;
+            bool arguments=false,record=false,recallMode=false;
             constexpr unsigned char args[]={0x41,0x0f,0xb7,0xd9,0x45,0x0f,0xb6,0xf8,0x48,0x8b,0xf2,
                 0x4c,0x8b,0xf1,0x48,0x8b,0x79,0x08,0x48,0x8d,0x57,0x08};
             constexpr unsigned char keyAndActor[]={0x8b,0x78,0x04,0x8b,0x00};
             constexpr unsigned char args3663[]={0x41,0x0f,0xb7,0xf9,0x45,0x0f,0xb6,0xf8,0x48,0x8b,0xf2,
                 0x4c,0x8b,0xf1,0x48,0x8b,0x59,0x08,0x48,0x8d,0x53,0x08};
             constexpr unsigned char keyAndActor3663[]={0x8b,0x58,0x04,0x8b,0x00};
+            // 1.0.0.3840 从第五个参数读取收回模式并传给原版收回函数。
+            constexpr BYTE recallModeArgument[]={0x0f,0xb6,0x45,0x50,0x88,0x44,0x24,0x28};
             for(DWORD i=0;i+sizeof(keyAndActor)<=length;++i) {
                 const auto q=image.base+begin+i;
                 if(i+sizeof(args)<=length && (!std::memcmp(q,args,sizeof(args)) || !std::memcmp(q,args3663,sizeof(args3663))))arguments=true;
                 if(!std::memcmp(q,keyAndActor,sizeof(keyAndActor)) || !std::memcmp(q,keyAndActor3663,sizeof(keyAndActor3663)))record=true;
+                if(i+sizeof(recallModeArgument)<=length && !std::memcmp(q,recallModeArgument,sizeof(recallModeArgument)))recallMode=true;
             }
             if(!arguments || !record || !spawnOutputIsDword(image,begin,length))continue;
             if(matches && target.spawnRva==begin)continue;
             if(++matches>1){target.spawnControl=nullptr;target.spawnRva=0;return;}
-            target.spawnRva=begin;target.spawnControl=reinterpret_cast<PartnerSpawnControl>(image.base+begin);
+            target.spawnRva=begin;target.spawnControl=reinterpret_cast<void*>(image.base+begin);
+            target.spawnControlHasRecallMode=recallMode;
         }
     }
 }
@@ -605,14 +609,30 @@ bool findMarriageRouting(const Image& image, MarriageCommitTarget& target, DWORD
             DWORD begin=0,length=0;
             if (!image.functionRange(at-1,begin,length)) continue;
             bool savedState=false, runtimeState=false;
-            for (DWORD i=0;i+10<=length;++i) {
+            constexpr unsigned char save[] = {0xc6,0x44,0xf8,0x2c,0x02};
+            constexpr unsigned char append[] = {0x41,0xb1,0x02,0x44,0x8b,0x40,0x08,0x48,0x8b,0xd6};
+            // 1.0.0.3663: the same component argument is held in r13 instead of rsi.
+            constexpr unsigned char appendR13[] = {0x41,0xb1,0x02,0x44,0x8b,0x40,0x08,0x49,0x8b,0xd5};
+            for (DWORD i=0;i+sizeof(save)<=length;++i) {
                 const auto q=image.base+begin+i;
-                constexpr unsigned char save[] = {0xc6,0x44,0xf8,0x2c,0x02};
-                constexpr unsigned char append[] = {0x41,0xb1,0x02,0x44,0x8b,0x40,0x08,0x48,0x8b,0xd6};
-                // 1.0.0.3663: the same component argument is held in r13 instead of rsi.
-                constexpr unsigned char appendR13[] = {0x41,0xb1,0x02,0x44,0x8b,0x40,0x08,0x49,0x8b,0xd5};
                 if (!std::memcmp(q,save,sizeof(save))) savedState=true;
-                if (!std::memcmp(q,append,sizeof(append)) || !std::memcmp(q,appendR13,sizeof(appendR13))) runtimeState=true;
+                if (i + sizeof(append) <= length &&
+                    (!std::memcmp(q,append,sizeof(append)) || !std::memcmp(q,appendR13,sizeof(appendR13))))
+                    runtimeState=true;
+
+                // 1.0.0.3840 keeps the same relationship record layout, but the
+                // post-eligibility path writes the key through the indexed record
+                // address instead of the older append sequence.  Decode the store
+                // shape so a register allocation change does not become a false
+                // positive.  The state=2 store above and this key store must both
+                // occur in the caller of the eligibility function.
+                hde64s instruction{};
+                const auto size = hde64_disasm(q, &instruction);
+                if (size && !(instruction.flags & F_ERROR) && instruction.opcode == 0x89 &&
+                    instruction.modrm_mod == 1 && instruction.modrm_rm == 4 &&
+                    instruction.sib_scale == 3 && (instruction.flags & F_DISP8) &&
+                    static_cast<unsigned char>(instruction.disp.disp8) == 0x28)
+                    runtimeState=true;
             }
             if (!savedState || !runtimeState) continue;
             if (++writers != 1) { error="multiple marriage write callers"; return false; }
@@ -888,7 +908,12 @@ bool FindPartnerRuntimeTarget(HMODULE module, MarriageCommitTarget& target, cons
         DWORD size = 0; if (!image.functionSize(call.second, size)) continue;
         const auto code = image.base + call.second;
         constexpr unsigned char head[] = {0x48,0x8b,0xc4,0x48,0x89,0x58,0x18,0x4c,0x89,0x48,0x20,0x48,0x89,0x50,0x10};
-        if (size < sizeof(head) || std::memcmp(code, head, sizeof(head))) continue;
+        // 1.0.0.3840 changed only the stack spill offsets in the creator
+        // prologue.  Keep the old ABI shape and accept that compiler variant
+        // after the downstream actor-field contract is verified below.
+        constexpr unsigned char head3840[] = {0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x4c,0x89,0x48,0x20,0x48,0x89,0x48,0x08};
+        if (size < sizeof(head) ||
+            (std::memcmp(code, head, sizeof(head)) && std::memcmp(code, head3840, sizeof(head3840)))) continue;
         unsigned ownerFields = 0;
         for (DWORD j = 0; j + 20 <= size; ++j) {
             const auto p = code + j;
@@ -1214,6 +1239,9 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
     std::vector<DWORD> strings;
     for(const auto& span:image.spans)for(DWORD at=span.begin;at+sizeof(name)<=span.end;++at)
         if(image.base[at]=='g' && !std::memcmp(image.base+at,name,sizeof(name)))strings.push_back(at);
+    bool usesTableLookup=false,ambiguousTableLookup=false;
+    NativeCharacterInfoFromTable tableLookup=nullptr;
+    void** tableSlot=nullptr;
     for(const auto& span:image.spans)if(span.executable)for(DWORD at=span.begin+96;at+7<=span.end;++at) {
         const auto q=image.base+at;
         if(q[0]!=0x4c || q[1]!=0x8d || q[2]!=5)continue;
@@ -1224,6 +1252,33 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
             if(p[0]!=0x48 || p[1]!=0x8d || p[2]!=0x15)continue;
             std::memcpy(&rel,p+3,4);const auto method=static_cast<std::int64_t>(j)+7+rel;
             DWORD ms=0;if(method<=0 || method>=image.size || !image.functionSize(static_cast<DWORD>(method),ms))continue;
+            // 1.0.0.3840: getCharacterName 传入资料表和角色编号，再读取同一原生文本字段。
+            constexpr BYTE tableLoad[]={0x8b,0xd7,0x48,0x8b,0x0d};
+            constexpr BYTE tableText[]={0x48,0x85,0xc0,0x48,0x0f,0x45,0xc8,
+                0x48,0x8b,0x89,0x10,1,0,0,0x48,0x8b,0x01,0x33,0xd2,0xff,0x50,0x08};
+            constexpr BYTE lookupEntry[]={0x48,0x89,0x5c,0x24,8,0x48,0x89,0x6c,0x24,0x18,
+                0x48,0x89,0x74,0x24,0x20,0x57,0x48,0x83,0xec,0x30,0x8b,0xea,0x48,0x8b,0xf1,0x3b,0x51,0x20};
+            bool tablePath=false;
+            for(const auto& call:callsIn(image,static_cast<DWORD>(method),ms,false)) {
+                if(call.first<method+9 || call.first+12+sizeof(tableText)>static_cast<DWORD>(method)+ms)continue;
+                const auto site=image.base+call.first;
+                if(std::memcmp(site-9,tableLoad,sizeof(tableLoad)) ||
+                    std::memcmp(site+5,"\x48\x8b\x0d",3) ||
+                    std::memcmp(site+12,tableText,sizeof(tableText)))continue;
+                usesTableLookup=tablePath=true;
+                DWORD lookupSize=0;
+                if(!image.functionSize(call.second,lookupSize) || lookupSize<sizeof(lookupEntry) ||
+                    std::memcmp(image.base+call.second,lookupEntry,sizeof(lookupEntry)))continue;
+                std::int32_t tableRelative=0;std::memcpy(&tableRelative,site-4,4);
+                const auto slot=static_cast<std::int64_t>(call.first)+tableRelative;
+                if(slot<=0 || slot>=image.size || !image.contains(static_cast<DWORD>(slot),sizeof(void*)))continue;
+                const auto lookup=reinterpret_cast<NativeCharacterInfoFromTable>(image.base+call.second);
+                const auto slotAddress=reinterpret_cast<void**>(image.base+slot);
+                if(tableLookup && (tableLookup!=lookup || tableSlot!=slotAddress))ambiguousTableLookup=true;
+                tableLookup=lookup;
+                tableSlot=slotAddress;
+            }
+            if(tablePath)continue;
             constexpr unsigned char textField[]={0x48,0x8b,0x88,0x10,1,0,0};
             if(!codeHas(image,static_cast<DWORD>(method),ms,textField,sizeof(textField)))continue;
             // Newer builds resolve the character table through a native function taking
@@ -1255,6 +1310,15 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
                     target.characters=reinterpret_cast<void**>(image.base+slot);target.nameOffset=0x110;
                 }
             }
+        }
+    }
+    if(usesTableLookup) {
+        target.characters=nullptr;
+        target.characterInfo=nullptr;
+        if(tableLookup && !ambiguousTableLookup) {
+            target.characterInfoFromTable=tableLookup;
+            target.characterTableSlot=tableSlot;
+            target.nameOffset=0x110;
         }
     }
     return target.modeOffset && worlds==1 && players==1 && target.clientWorld &&
@@ -1351,9 +1415,15 @@ bool FindPartnerSummonTarget(HMODULE module,const MarriageCommitTarget& marriage
     }
     if(descriptors!=1){error="native summon packet descriptor not unique";return false;}
     std::vector<DWORD> dispatchRoots;
+    constexpr BYTE spawnWithRecallMode[]={
+        0x48,0x8b,0x45,0x40,0x48,0x8b,0x4f,0x68,0x44,0x0f,0xb6,0x06,0x0f,0xb6,0x10,
+        0x48,0x8b,0x89,0x68,0x01,0,0,0x88,0x54,0x24,0x20,0x48,0x8d,0x55,0x28};
     for(const auto& span:image.spans)if(span.executable)for(DWORD at=span.begin;at+5<=span.end;++at) {
         if(image.base[at]!=0xe8)continue;std::int32_t relative=0;std::memcpy(&relative,image.base+at+1,4);
         if(static_cast<std::int64_t>(at)+5+relative!=marriage.spawnRva)continue;
+        if(marriage.spawnControlHasRecallMode &&
+            (at-span.begin<sizeof(spawnWithRecallMode) ||
+            std::memcmp(image.base+at-sizeof(spawnWithRecallMode),spawnWithRecallMode,sizeof(spawnWithRecallMode))))continue;
         DWORD root=0;if(image.functionRoot(at,root))dispatchRoots.push_back(root);
     }
     DWORD handlerRva=0,handlerSize=0;
@@ -1396,15 +1466,26 @@ bool FindPartnerSummonTarget(HMODULE module,const MarriageCommitTarget& marriage
             if(untouched)rawArgument=true;
         }
         if(!rawArgument)continue;
-        if(!target.dispatch){target.dispatchRva=call.second;target.dispatch=reinterpret_cast<NativePartnerSummonDispatch>(image.base+call.second);++dispatches;}
+        if(marriage.spawnControlHasRecallMode) {
+            if(call.first<handlerRva+23)continue;
+            const auto fifth=arguments-9;
+            if(std::memcmp(fifth,"\x48\x8d\x45",3) || fifth[3]==arguments[3] || fifth[3]==arguments[7] ||
+                std::memcmp(fifth+4,"\x48\x89\x44\x24\x20",5))continue;
+            const BYTE readMode[]={0x41,0xb8,1,0,0,0,0x48,0x8d,0x55,fifth[3]};
+            if(!codeHas(image,handlerRva,call.first-handlerRva,readMode,sizeof(readMode)))continue;
+        }
+        if(!target.dispatchRva){target.dispatchRva=call.second;++dispatches;}
         else if(target.dispatchRva!=call.second)++dispatches;
     }
     if(dispatches!=1 || !rawReader){error=rawReader?"native summon server dispatcher not unique":"native summon byte reader not compatible";return false;}
+    if(marriage.spawnControlHasRecallMode)
+        target.dispatchWithRecallMode=reinterpret_cast<NativePartnerSummonDispatchWithRecallMode>(image.base+target.dispatchRva);
+    else target.dispatch=reinterpret_cast<NativePartnerSummonDispatch>(image.base+target.dispatchRva);
     unsigned senders=0;
     constexpr BYTE oneByte[]={0x41,0xb8,1,0,0,0},fourBytes[]={0x41,0xb8,4,0,0,0};
     constexpr BYTE peerSlot[]={0x48,0x8b,3,0x48,0x8b,0xcb,0xff,0x90,0x68,1,0,0};
     constexpr BYTE rawWrite[]={0x44,0x8b,0xc7,0x48,0x03,0x4b,0x10};
-    for(const auto& span:image.spans)if(span.executable)for(DWORD at=span.begin;at+5<=span.end;++at) {
+    for(const auto& span:image.spans)if(span.executable && !marriage.spawnControlHasRecallMode)for(DWORD at=span.begin;at+5<=span.end;++at) {
         if(image.base[at]!=0xe8)continue;std::int32_t relative=0;std::memcpy(&relative,image.base+at+1,4);
         if(static_cast<std::int64_t>(at)+5+relative!=marriage.lookupRva)continue;
         DWORD begin=0,length=0;if(!image.functionRange(at,begin,length) || length>512)continue;
@@ -1441,19 +1522,96 @@ bool FindPartnerSummonTarget(HMODULE module,const MarriageCommitTarget& marriage
             } else if(target.sendRva!=send.second || (pointerInfo ? reinterpret_cast<const BYTE*>(target.playableInfoByPointer) : reinterpret_cast<const BYTE*>(target.playableInfo))!=image.base+info.second || target.playableKeyOffset!=q[3])++senders;
         }
     }
+    // 新版发送入口按 1、4、1 字节写入动作、角色键和收回模式。
+    if(marriage.spawnControlHasRecallMode) {
+        constexpr BYTE infoHead[]={0x8b,0xea,0x48,0x8b,0xf1,0x3b,0x51,0x20};
+        constexpr BYTE writerCallShape[]={0x4d,0x8b,0xd0};
+        constexpr BYTE ownerCallShape[]={0x49,0x8b,0xf9};
+        constexpr BYTE keyRead[]={0x8b,0x07};
+        constexpr BYTE recallModeField[]={0x41,0xb8,1,0,0,0,0x48,0x8b,0x95,0xb0,0x7f,0,0};
+        constexpr BYTE modeInit[]={0xc6,0x84,0x24,0x80,0,0,0,1,0x8b,0xd3};
+        constexpr BYTE sendArgs[]={0x48,0x85,0xc0,0x4c,0x0f,0x45,0xc8,
+            0x48,0x8d,0x84,0x24,0x80,0,0,0,0x48,0x89,0x44,0x24,0x20,
+            0x4c,0x8d,0x84,0x24,0x88,0,0,0,0x48,0x8b,0xce};
+        for(const auto& span:image.spans)if(span.executable)for(DWORD at=span.begin;at+5<=span.end;++at) {
+            if(image.base[at]!=0xe8)continue;
+            std::int32_t relative=0;std::memcpy(&relative,image.base+at+1,4);
+            if(static_cast<std::int64_t>(at)+5+relative!=marriage.lookupRva)continue;
+            DWORD begin=0,length=0;if(!image.functionRange(at,begin,length) || length>4096)continue;
+            const auto calls=callsIn(image,begin,length,false);
+            for(std::size_t i=0;i+1<calls.size();++i) {
+                const auto info=calls[i],send=calls[i+1];
+                DWORD infoSize=0,sendSize=0;
+                if(!image.functionSize(info.second,infoSize) || !image.functionSize(send.second,sendSize) || sendSize>1024)continue;
+                if(!codeHas(image,info.second,infoSize,infoHead,sizeof(infoHead)))continue;
+                if(info.first<begin+17 || send.first-info.first!=43 ||
+                    std::memcmp(image.base+info.first-17,modeInit,sizeof(modeInit)) ||
+                    std::memcmp(image.base+info.first+12,sendArgs,sizeof(sendArgs)))continue;
+                bool pairedFields=false;
+                for(DWORD j=0;j+sizeof(oneByte)<=sendSize;++j) {
+                    if(std::memcmp(image.base+send.second+j,oneByte,sizeof(oneByte)))continue;
+                    for(DWORD k=j+sizeof(oneByte);k<=j+96 && k+sizeof(fourBytes)<=sendSize;++k)
+                        if(!std::memcmp(image.base+send.second+k,fourBytes,sizeof(fourBytes))) {pairedFields=true;break;}
+                    if(pairedFields)break;
+                }
+                if(!pairedFields || !codeHas(image,send.second,sendSize,recallModeField,sizeof(recallModeField)) ||
+                    !codeHas(image,send.second,sendSize,writerCallShape,sizeof(writerCallShape)) ||
+                    !codeHas(image,send.second,sendSize,ownerCallShape,sizeof(ownerCallShape)) ||
+                    !codeHas(image,send.second,sendSize,keyRead,sizeof(keyRead)))continue;
+                bool samePacket=false,rawWriter=false;
+                for(DWORD j=0;j+5<=sendSize;++j)if(image.base[send.second+j]==0xb9) {
+                    DWORD identifier=0;std::memcpy(&identifier,image.base+send.second+j+1,4);
+                    if(identifier==packet)samePacket=true;
+                }
+                for(const auto& writer:callsIn(image,send.second,sendSize)) {
+                    DWORD writerSize=0;
+                    if(image.functionSize(writer.second,writerSize) &&
+                        codeHas(image,writer.second,writerSize,rawWrite,sizeof(rawWrite)))rawWriter=true;
+                }
+                if(!samePacket || !rawWriter)continue;
+                void** ownerSlot=nullptr;
+                if(info.first>=begin+7 && image.base[info.first-7]==0x48 && image.base[info.first-6]==0x8b &&
+                    image.base[info.first-5]==0x0d) {
+                    std::int32_t ownerRelative=0;std::memcpy(&ownerRelative,image.base+info.first-4,4);
+                    const auto slot=static_cast<std::int64_t>(info.first)+ownerRelative;
+                    if(slot>0 && slot<image.size && image.contains(static_cast<DWORD>(slot),sizeof(void*)))
+                        ownerSlot=reinterpret_cast<void**>(image.base+slot);
+                }
+                if(!ownerSlot)continue;
+                if(!target.sendWithRecallMode) {
+                    target.sendRva=send.second;
+                    target.sendWithRecallMode=reinterpret_cast<NativePartnerSummonSendWithRecallMode>(image.base+send.second);
+                    target.playableInfo=reinterpret_cast<NativePlayableInfo>(image.base+info.second);
+                    target.playableInfoOwnerSlot=ownerSlot;target.playableKeyOffset=0;++senders;
+                } else if(target.sendRva!=send.second || target.playableInfo!=reinterpret_cast<NativePlayableInfo>(image.base+info.second) ||
+                    target.playableInfoOwnerSlot!=ownerSlot)++senders;
+            }
+        }
+    }
     if(senders!=1){error="native summon client sender/playable key ABI not unique";target={};return false;}
     error=nullptr;return true;
 }
 
 bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerSummonTarget& target,const char*& error) {
     target.homeAction=nullptr;target.homeEnterReturn=nullptr;
+    target.homeRecordsOffset=target.homeRecordStride=0;
     error="home partner entry not uniquely verified";
-    Image image;if(!image.open(module) || !target.sendRva || !marriage.lookupRva)return false;
+    Image image;if(!image.open(module) || !target.sendRva || (!target.send && !target.sendWithRecallMode) ||
+        !marriage.lookupRva || marriage.npcKeyOffsets[0]!=0x68 || marriage.runtime.contentsComponentOffset!=0x168)return false;
     // 原生入口核对住宅所属角色，并在所选伴侣已有实例时不发送召唤请求。
     constexpr BYTE houseTable[]={0x48,0x8b,0x46,0x68,0x4c,0x8b,0x98,0x68,0x01,0,0,0x45,0x8b,0x83,0x50,0x01,0,0};
     constexpr BYTE houseRecords[]={0x4d,0x8b,0x8b,0x48,0x01,0,0};
     constexpr BYTE roleRead[]={0x0f,0xb7,0x5f,0x04,0x66,0x89,0x5c,0x24,0x70};
     constexpr BYTE boundGate[]={0x8b,0x40,0x04,0x80,0x7c,0x24,0x78,0,0x74,0x1f,0x85,0xc0,0x74,0x1f};
+    // 新版住宅记录以 12 字节为步长，角色仍在记录起点后 8 字节。
+    constexpr BYTE houseTable3840[]={0x48,0x8b,0x46,0x68,0x4c,0x8b,0x98,0x68,0x01,0,0,0x45,0x8b,0x83,0x70,0x01,0,0};
+    constexpr BYTE houseRecords3840[]={0x4d,0x8b,0x8b,0x68,0x01,0,0};
+    constexpr BYTE recordIndex3840[]={0x8b,0xc2,0x48,0x8d,0x0c,0x40,0x48,0x8d,0x0c,0x8d,0,0,0,0,0x42,0x39,0x1c,0x09};
+    constexpr BYTE recordRole3840[]={0x49,0x8d,0x79,0x04,0x48,0x03,0xf9};
+    constexpr BYTE roleRead3840[]={0x0f,0xb7,0x5f,0x04,0xb8,0xff,0xff,0,0,0x66,0x3b,0xd8};
+    constexpr BYTE boundGate3840[]={0x8b,0x40,0x04,0x80,0xbc,0x24,0x88,0,0,0,0,0x74,0x1f,0x85,0xc0,0x74,0x1f};
+    constexpr BYTE homeMode3840[]={0xc6,0x84,0x24,0x80,0,0,0,1,0x8b,0xd3};
+    const bool hasRecallMode=target.sendWithRecallMode!=nullptr;
     DWORD helper=0;unsigned helpers=0;
     for(const auto& span:image.spans)if(span.executable) {
         DWORD at=span.begin;
@@ -1462,10 +1620,19 @@ bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,P
             at=static_cast<DWORD>(p-image.base)+1;std::int32_t rel=0;std::memcpy(&rel,p+1,4);
             if(static_cast<std::int64_t>(at)+4+rel!=target.sendRva)continue;
             DWORD begin=0,size=0;if(!image.functionRange(at-1,begin,size) || size>512)continue;
-            if(!codeHas(image,begin,size,houseTable,sizeof(houseTable)) || !codeHas(image,begin,size,houseRecords,sizeof(houseRecords)) ||
-               !codeHas(image,begin,size,roleRead,sizeof(roleRead)) || !codeHas(image,begin,size,boundGate,sizeof(boundGate)))continue;
-            const auto calls=callsIn(image,begin,size);
+            if(hasRecallMode) {
+                if(!codeHas(image,begin,size,houseTable3840,sizeof(houseTable3840)) ||
+                    !codeHas(image,begin,size,houseRecords3840,sizeof(houseRecords3840)) ||
+                    !codeHas(image,begin,size,recordIndex3840,sizeof(recordIndex3840)) ||
+                    !codeHas(image,begin,size,recordRole3840,sizeof(recordRole3840)) ||
+                    !codeHas(image,begin,size,roleRead3840,sizeof(roleRead3840)) ||
+                    !codeHas(image,begin,size,boundGate3840,sizeof(boundGate3840)) ||
+                    !codeHas(image,begin,size,homeMode3840,sizeof(homeMode3840)))continue;
+            } else if(!codeHas(image,begin,size,houseTable,sizeof(houseTable)) || !codeHas(image,begin,size,houseRecords,sizeof(houseRecords)) ||
+                !codeHas(image,begin,size,roleRead,sizeof(roleRead)) || !codeHas(image,begin,size,boundGate,sizeof(boundGate)))continue;
+            const auto calls=callsIn(image,begin,size,false);
             if(std::none_of(calls.begin(),calls.end(),[&](const auto& call){return call.second==marriage.lookupRva;}))continue;
+            if(std::none_of(calls.begin(),calls.end(),[&](const auto& call){return call.first==at-1 && call.second==target.sendRva;}))continue;
             if(helper!=begin){helper=begin;++helpers;}
         }
     }
@@ -1486,6 +1653,8 @@ bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,P
     }
     if(enters!=1 || leaves!=1 || parent!=leaveParent){error="home enter and leave callers not uniquely paired";return false;}
     target.homeAction=reinterpret_cast<NativeHomePartnerAction>(image.base+helper);
+    target.homeRecordsOffset=hasRecallMode?0x168:0x148;
+    target.homeRecordStride=hasRecallMode?12:48;
     target.homeEnterReturn=const_cast<BYTE*>(image.base+enter);error=nullptr;return true;
 }
 

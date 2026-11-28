@@ -6,6 +6,18 @@
 using MarriageEligibility = bool(__fastcall*)(void*, std::uint16_t, void*);
 using LivingPartnerLookup = void*(__fastcall*)(void*, std::uint16_t);
 using PartnerSpawnControl = void*(__fastcall*)(void*, void*, bool, std::uint16_t);
+using PartnerSpawnControlWithRecallMode = void*(__fastcall*)(void*, void*, bool, std::uint16_t, BYTE);
+struct PartnerSpawnCall {
+    PartnerSpawnControl legacy = nullptr;
+    PartnerSpawnControlWithRecallMode withRecallMode = nullptr;
+    BYTE recallMode = 0;
+
+    explicit operator bool() const { return legacy || withRecallMode; }
+    void* operator()(void* component, void* result, bool spawn, std::uint16_t playable) const {
+        if (withRecallMode) return withRecallMode(component,result,spawn,playable,recallMode);
+        return legacy(component,result,spawn,playable);
+    }
+};
 using PluginLog = void(*)(const char*);
 
 using NativePartnerCreate = void*(__fastcall*)(void*, DWORD*, std::uint16_t, DWORD*, const DWORD*, bool);
@@ -46,8 +58,9 @@ struct MarriageCommitTarget {
     void* commitCallReturn = nullptr;
     DWORD writerRva = 0;
     unsigned npcKeyOffsets[4] = {};
-    PartnerSpawnControl spawnControl = nullptr;
+    void* spawnControl = nullptr;
     DWORD spawnRva = 0;
+    bool spawnControlHasRecallMode = false;
     PartnerRuntimeTarget runtime{};
 };
 
@@ -98,9 +111,9 @@ void* EvaluateLivingPartnerSelection(const MarriageCommitTarget& layout, LivingP
 bool InstallMarriageCommitHook(HMODULE module, PluginLog writeLog, void* livingEvaluator = nullptr);
 bool IsPartnerSpawnHookReady();
 // 按真实关系核对每位伴侣的实例；一位失败不会跳过其他对象。
-void* EvaluatePartnerSpawnAction(const MarriageCommitTarget& layout, PartnerSpawnControl original,
+void* EvaluatePartnerSpawnAction(const MarriageCommitTarget& layout, PartnerSpawnCall original,
     void* component, void* result, bool spawn, std::uint16_t playable, bool enabled);
-PartnerActionObservation EvaluateSelectedPartnerAction(const MarriageCommitTarget& layout,PartnerSpawnControl original,
+PartnerActionObservation EvaluateSelectedPartnerAction(const MarriageCommitTarget& layout,PartnerSpawnCall original,
     void* component,std::uint16_t playable,DWORD key,std::uint16_t character,bool spawn);
 // preferredPartnerKey=0 时跟随本进程中本次写入目标；非 0 仅选择已属本角色的已婚记录。
 void SetMarriageCommitOverride(bool enabled, DWORD preferredPartnerKey = 0, bool spawnAll = false,

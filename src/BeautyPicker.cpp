@@ -55,7 +55,10 @@ bool player(void*& actor,void*& component,std::uint16_t& playable) {
 std::wstring partnerName(const BeautyPartnerOption& partner,unsigned index) {
     void* manager=nullptr;void* cache=nullptr;void* info=nullptr;void* name=nullptr;void* vt=nullptr;void* method=nullptr;
     DWORD count=0;
-    if(ui.characterInfo && partner.character!=0xffff)info=ui.characterInfo(&partner.character);
+    if(ui.characterInfoFromTable && partner.character!=0xffff) {
+        if(read(&manager,ui.characterTableSlot,sizeof(manager)) && manager)
+            info=ui.characterInfoFromTable(manager,partner.character);
+    } else if(ui.characterInfo && partner.character!=0xffff)info=ui.characterInfo(&partner.character);
     else if(ui.characters && read(&manager,ui.characters,8) && field(manager,8,count) && count<=65536 && partner.character<count &&
         field(manager,0x58,cache))field(cache,static_cast<unsigned>(partner.character)*8,info);
     if(field(info,ui.nameOffset,name) && field(name,0,vt) && field(vt,8,method)) {
@@ -203,6 +206,7 @@ bool InstallBeautyPicker(HMODULE module,const MarriageCommitTarget& target,Plugi
     InstallPartnerManager(module,target);
     auto status=MH_CreateHook(reinterpret_cast<void*>(ui.entry),reinterpret_cast<void*>(&entry),reinterpret_cast<void**>(&original));
     if(status==MH_OK) {status=MH_EnableHook(reinterpret_cast<void*>(ui.entry));if(status!=MH_OK)MH_RemoveHook(reinterpret_cast<void*>(ui.entry));}
-    if(logger){char line[192];sprintf_s(line,"BEAUTY PICKER HOOK: status=%s names=%d; native editor/target routing, plugin selection window.",MH_StatusToString(status),ui.characters!=nullptr || ui.characterInfo!=nullptr);logger(line);}
+    if(logger){char line[192];sprintf_s(line,"BEAUTY PICKER HOOK: status=%s names=%d; native editor/target routing, plugin selection window.",MH_StatusToString(status),
+        ui.characters!=nullptr || ui.characterInfo!=nullptr || ui.characterInfoFromTable!=nullptr);logger(line);}
     return status==MH_OK;
 }
