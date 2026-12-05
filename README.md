@@ -110,7 +110,7 @@ Language=zh-CN
 - 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.asi)
 - 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.ini)
 - 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/winmm.dll)
-- 完整安装包包含 `DearImGui-LICENSE.txt`、`MinHook-LICENSE.txt` 和 `Ultimate-ASI-Loader-LICENSE.txt`，再分发时一并保留。
+- 完整安装包的 ZIP 注释包含 Dear ImGui、MinHook 和 Ultimate ASI Loader 的许可证全文。三个许可证也可以从 Release 附件单独下载，再分发时一并保留。
 
 
 ### 2. 退出游戏并备份存档
