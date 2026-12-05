@@ -52,6 +52,7 @@ void testLegacyUtf8() {
     CHECK(setting(file,L"Conditions",L"IgnoreAffinityLevel")==L"1");
     CHECK(setting(file,L"Relationships",L"PreferredPartnerKey")==L"778");CHECK(setting(file,L"Relationships",L"BeautyPartnerPicker")==L"0");
     CHECK(setting(file,L"UI",L"Language")==L"en-US");CHECK(setting(file,L"UI",L"ManagerHotkey")==L"F8");
+    CHECK(setting(file,L"UI",L"ManagerGamepadShortcut")==L"LS+RB");
     CHECK(setting(file,L"PartnerNames",L"3.778.2211")==L"v1:5C0F7F8E");assertIdempotent(file);
     puts("PASS: old UTF-8 INI gains documented missing keys; explicit values, comments, names and unknown sections preserved.");
 }

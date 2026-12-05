@@ -14,6 +14,7 @@
 - `/MT` 静态链接 C/C++ 运行库；插件本身不要求另外安装 VC 运行库包。
 - [MinHook](https://github.com/TsudaKageyu/minhook) v1.3.4，固定提交 `c3fcafdc10146beb5919319d0683e44e3c30d537`。必要的 x64 源码位于 `vendor/minhook`，保持上游实现不变。用于提交、对象查询、实例创建 / 出场、交互请求及离婚的内联挂钩和指令解析，静态编译进插件，不需要额外运行时 DLL。
 - MinHook 与所含 HDE 代码的 BSD 许可证保留于 `vendor/minhook/LICENSE.txt`；构建时复制为 `build/MinHook-LICENSE.txt`，分发二进制时应一并保留。
+- [Dear ImGui](https://github.com/ocornut/imgui) v1.92.5，固定提交 `6d910d5487d11ca567b61c7824b0c78c569d62f0`。核心和 Win32 / Direct3D 11 后端位于 `vendor/imgui`，以 `/MT` 编译，通过静态库链接进 ASI。界面使用 Windows 自带的中文字体和输入法。MIT 许可证构建时复制为 `build/DearImGui-LICENSE.txt`，分发二进制时一并保留。
 
 ## 研究参考
 

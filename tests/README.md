@@ -20,6 +20,9 @@ Windows x64，需要与 `build.cmd` 相同的 MSVC 工具链。
 
 热键回归覆盖功能键、字母、数字、命名键别名、组合键及大小写/空格处理；使用模拟按键状态核对主键及修饰键匹配，不向游戏发送输入。临时 INI 验证重新读取后更换绑定、缺失/无效值回退 F8，且不重写原值。管理窗口打开时刷新热键，确认标题变化而选中项、滚动位置、未保存名字和偏好保持不变。
 
+手柄回归模拟 XInput 连接、断开、重新连接、开窗时已有按键按下、方向长按、默认 LS + RB 和自定义组合键。两套系统备用对话框也验证选人、切换焦点、确认和取消。
+ImGui 回归核对列表实际焦点、列表末尾长按、设置弹窗逐层返回、A/B 退出改名时保留草稿，以及录制前直接取消和停用。输入回归还验证扳机按压深度和持续时间、额外按键拒绝、B 的取消和绑定，以及 A/B 交叠时的实体按键释放。
+
 召唤回归分别验证按钮结束模态窗口后才发请求、两种语言的按钮文案、未选中/不可用/忙碌/过期上下文不发请求，以及名字和优先伴侣不改变。模拟请求桥接在独立服务端线程恢复规范布尔值并匹配目标，验证普通请求透传、重复/迟到/错误玩家或角色令牌、发送失败、排队期间切换角色及超时。选中动作测试复用真实的关系读取与作用域选人，即使全员开关和全局偏好指向其他对象，也只调用所选真实已婚对象；只为窗口所选对象使用原版同行创建参数，原版全员及普通创建路径保持原行为。传入 EXE 时额外验证召唤请求入口及字段宽度变化时拒绝。
 
 收回回归沿用同一组请求失败用例，核对服务端收到规范的 false、召唤与收回不能交叉复用旧令牌，以及两个按钮的双语文案、布局、忙碌与失效状态。选中收回验证全员开关及另一位优先伴侣不影响目标，保留原生失败结果，收回作用域不允许创建角色；普通全员召唤/收回均保持原行为。
@@ -34,18 +37,16 @@ Windows x64，需要与 `build.cmd` 相同的 MSVC 工具链。
 
 定位程序只在独立进程内把 EXE 映射为数据，不调用游戏入口或原生函数，不安装挂钩。
 
-检查界面和 F8 的交互可在 x64 Native Tools 命令行运行：
+运行回归后可单独预览 ImGui 界面：
 
 ```cmd
-cl /nologo /utf-8 /std:c++17 /O2 /W4 /MT /EHsc /DPARTNER_MANAGER_PREVIEW tests\PartnerManagerTests.cpp src\PartnerHotkey.cpp src\UiLanguage.cpp /Fobuild\ /link user32.lib /OUT:build\PartnerManagerPreview.exe
-build\PartnerManagerPreview.exe
+build\PartnerManagerTests.exe --preview
 ```
 
 聚焦测试宿主后按 F8 打开窗口，Escape 关闭；关闭宿主结束测试。所有对象和名字仍为模拟数据。以上检查不能代替游戏内显示、读档和召唤的实机验证。
 
-美容窗口可单独预览（先运行一次 `build.cmd` 生成 MinHook 对象）：
+美容窗口也可以单独预览：
 
 ```cmd
-cl /nologo /utf-8 /std:c++17 /O2 /W4 /MT /EHsc /DPARTNER_BEAUTY_PREVIEW tests\BeautyPickerTests.cpp src\UiLanguage.cpp /Fobuild\ /link user32.lib build\buffer.obj build\hook.obj build\trampoline.obj build\hde64.obj /OUT:build\BeautyPickerPreview.exe
-build\BeautyPickerPreview.exe
+build\BeautyPickerTests.exe --preview
 ```

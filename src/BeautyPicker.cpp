@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include "BeautyPicker.h"
 #include "PartnerManager.h"
+#include "UiGamepad.h"
+#include "UiImGui.h"
 #include "UiLanguage.h"
 #include "../vendor/minhook/include/MinHook.h"
 #include <string>
@@ -82,11 +84,10 @@ struct Choice {
     std::vector<BeautyPartnerOption> partners;
     std::uint16_t playable=0xffff;
     std::vector<std::wstring> names;
+    UiGamepad gamepad;
     int initial=0,selected=-1;
 };
-void fillBeautyList(HWND window,Choice& data) {
-    const auto previous=SendDlgItemMessageW(window,100,LB_GETCURSEL,0,0);
-    const auto top=SendDlgItemMessageW(window,100,LB_GETTOPINDEX,0,0);
+void populateChoiceNames(Choice& data) {
     data.names.clear();
     for(unsigned i=0;i<data.partners.size();++i)data.names.push_back(PartnerDisplayName(data.playable,data.partners[i],i));
     const auto originalNames=data.names;
@@ -95,6 +96,11 @@ void fillBeautyList(HWND window,Choice& data) {
         for(std::size_t j=0;j<data.names.size();++j)if(i!=j && originalNames[i]==originalNames[j])duplicate=true;
         if(duplicate)data.names[i]+=L" ["+std::to_wstring(data.partners[i].key)+L"]";
     }
+}
+void fillBeautyList(HWND window,Choice& data) {
+    const auto previous=SendDlgItemMessageW(window,100,LB_GETCURSEL,0,0);
+    const auto top=SendDlgItemMessageW(window,100,LB_GETTOPINDEX,0,0);
+    populateChoiceNames(data);
     SendDlgItemMessageW(window,100,WM_SETREDRAW,FALSE,0);
     SendDlgItemMessageW(window,100,LB_RESETCONTENT,0,0);
     for(const auto& name:data.names)SendDlgItemMessageW(window,100,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
@@ -116,9 +122,12 @@ INT_PTR CALLBACK dialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         data=reinterpret_cast<Choice*>(lp);SetWindowLongPtrW(window,DWLP_USER,lp);
         InitializeUiLanguageSelector(window);RegisterUiLanguageWindow(window);refreshBeautyLanguage(window,*data);
         CenterUiDialog(window,GetParent(window));
+        SetTimer(window,UiGamepadTimer,UiGamepadInterval,nullptr);
         SetFocus(GetDlgItem(window,100));return FALSE;
     }
-    if(message==WM_DESTROY){UnregisterUiLanguageWindow(window);return TRUE;}
+    if(message==WM_DESTROY){KillTimer(window,UiGamepadTimer);UnregisterUiLanguageWindow(window);return TRUE;}
+    if(message==WM_ACTIVATE && LOWORD(wp)==WA_INACTIVE && data)data->gamepad.reset();
+    if(message==WM_TIMER && wp==UiGamepadTimer && data){PollDialogGamepad(window,data->gamepad,100,IDOK);return TRUE;}
     if(message==UiLanguageChangedMessage() && data){refreshBeautyLanguage(window,*data);return TRUE;}
     if(message==WM_CLOSE) {EndDialog(window,IDCANCEL);return TRUE;}
     if(message==WM_COMMAND && data) {
@@ -161,14 +170,81 @@ std::vector<BYTE> beautyLayout() {
     control(layout,WS_TABSTOP,225,222,55,18,IDCANCEL,0x80,UiString(UiText::Cancel));
     return layout;
 }
+
+INT_PTR showBeautyImGui(HWND owner,Choice& data) {
+    int selected=data.initial;
+    bool first=true,popupOpen=false,languageError=false;
+    auto language=GetUiLanguage();
+    std::vector<std::string> names;
+    const auto refreshNames=[&] {
+        populateChoiceNames(data);
+        names.clear();
+        for(const auto& name:data.names)names.push_back(UiUtf8(name));
+    };
+    refreshNames();
+    return ShowImGuiDialog(owner,UiString(UiText::BeautyTitle),624,506,[&](HWND window,float scale) {
+        if(language!=GetUiLanguage()) {
+            language=GetUiLanguage();
+            SetWindowTextW(window,UiString(UiText::BeautyTitle));
+            refreshNames();
+        }
+        UiImGuiHeader(UiText::BeautyTitle,UiText::BeautyHelp,scale);
+        const float listHeight=(std::max)(86*scale,ImGui::GetContentRegionAvail().y-132*scale);
+        bool confirm=false;
+        if(ImGui::BeginChild("##beauty-partners",{0,listHeight},ImGuiChildFlags_Borders|ImGuiChildFlags_NavFlattened)) {
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(names.size()));
+            if(first && selected>=0 && static_cast<std::size_t>(selected)<names.size())clipper.IncludeItemByIndex(selected);
+            while(clipper.Step())for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
+                ImGui::PushID(row);
+                if(first && row==selected)ImGui::SetKeyboardFocusHere();
+                const bool clicked=UiImGuiPartnerRow(names[static_cast<std::size_t>(row)],row==selected,scale);
+                if(first && row==selected)ImGui::SetScrollHereY(0.5f);
+                if(clicked || ImGui::IsItemFocused())selected=row;
+                if(clicked && (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) ||
+                    ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) || ImGui::IsKeyPressed(ImGuiKey_Enter,false) ||
+                    ImGui::IsKeyPressed(ImGuiKey_Space,false)))confirm=true;
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+        first=false;
+        UiText confirmHint=UiText::PadBeauty;
+        ImGui::BeginGroup();
+        if(!UiImGuiLanguage(window,scale))languageError=true;
+        if(ImGui::IsItemFocused())confirmHint=UiText::LanguageLabel;
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetWindowWidth()-302*scale);
+        ImGui::AlignTextToFramePadding();
+        if(UiImGuiButton(UiText::Cancel,{104*scale,40*scale}))return static_cast<int>(IDCANCEL);
+        if(ImGui::IsItemFocused())confirmHint=UiText::Cancel;
+        ImGui::SameLine();
+        confirm|=UiImGuiButton(UiText::PadBeauty,{164*scale,40*scale},!names.empty(),true);
+        if(languageError)ImGui::TextWrapped("%s",UiCaption(UiText::LanguageSaveFailed).c_str());
+        UiImGuiFooter(scale,confirmHint,UiText::Cancel);
+        if(UiImGuiBack(popupOpen))return static_cast<int>(IDCANCEL);
+        popupOpen=ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
+        if(confirm && selected>=0 && static_cast<std::size_t>(selected)<names.size()) {
+            data.selected=selected;
+            return static_cast<int>(IDOK);
+        }
+        return 0;
+    });
+}
+
 DWORD choose(const std::vector<BeautyPartnerOption>& partners,std::uint16_t playable) {
     Choice data;data.partners=partners;data.playable=playable;
     const auto previous=static_cast<DWORD>(InterlockedCompareExchange(&lastChoice,0,0));
     for(unsigned i=0;i<partners.size();++i)if(partners[i].key==previous)data.initial=static_cast<int>(i);
-    const auto layout=beautyLayout();
     HWND owner=GetForegroundWindow();DWORD pid=0;GetWindowThreadProcessId(owner,&pid);
     if(pid!=GetCurrentProcessId())owner=nullptr;
-    const auto result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),owner,dialog,reinterpret_cast<LPARAM>(&data));
+    auto result=showBeautyImGui(owner,data);
+    if(result==-1) {
+        if(logger)logger("BEAUTY PICKER: ImGui initialization failed; using the Windows dialog.");
+        const auto layout=beautyLayout();
+        result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),
+            owner,dialog,reinterpret_cast<LPARAM>(&data));
+    }
     if(result==IDOK && data.selected>=0) {
         const auto key=partners[static_cast<std::size_t>(data.selected)].key;
         InterlockedExchange(&lastChoice,static_cast<LONG>(key));return key;

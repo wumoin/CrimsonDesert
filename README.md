@@ -2,9 +2,9 @@
 
 为《红色沙漠》提供可配置的恋爱与婚姻条件覆盖，支持继续与其他对象结婚、管理已有伴侣，以及全员召唤 / 收回与读档同行恢复。Windows x64 ASI 插件。
 
-[下载 v0.1.7](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.7) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
+[下载 v0.1.8](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.8) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
 
-当前版本为 **v0.1.7 实验预发布版**，适配游戏 **1.0.0.3840**，修复指定伴侣召唤闪退、窗口原名显示和归家补召唤。默认按 **F8** 打开管理，支持分别改名、伴侣美容选择和中文 / English 界面。
+当前版本为 **v0.1.8 实验预发布版**。伴侣管理和美容选择采用新版界面，支持中文 / English、手柄导航和快捷键录制。默认按 **F8** 或手柄 **LS + RB** 打开伴侣管理。
 
 从旧版本升级时，请退出游戏后替换 ASI，保留现有 INI。
 
@@ -24,7 +24,9 @@
 | F8 伴侣管理 | 按 F8 列出当前角色的已婚对象，设置优先伴侣、恢复自动选择、保存或重置各自的名字 |
 | 管理窗口召唤 / 收回 | 选择一位已婚伴侣，点击“召唤所选伴侣”或“收回所选伴侣”，通过原版请求只处理该对象 |
 | 伴侣美容选择 | 点击伴侣美容后，在插件窗口中选择已婚对象，再进入原版美容；取消时不打开编辑器 |
-| 弹窗中英文切换 | 两个弹窗顶部共用“语言 / Language”选择，立即切换文案并记住设置 |
+| 弹窗手柄操作 | 默认按 LS + RB 打开伴侣管理，两个 ImGui 弹窗都支持手柄导航 |
+| 功能设置 | 在伴侣管理内直接开关插件功能，保存到现有 INI |
+| 弹窗中英文切换 | 两个弹窗共用“语言 / Language”选择，立即切换文案并记住设置 |
 | 全员召唤 / 收回 | 在召唤 / 收回结婚对象时，同步召唤 / 收回所有已婚对象 |
 | 读档恢复同行 | 分别读取各位已婚伴侣保存的同行状态，只恢复已选择同行的对象 |
 
@@ -42,26 +44,43 @@
 - **收回所选伴侣**：关闭管理窗口后发送原版收回请求；正在同行时先通过原版流程让该成员退队，再收回选中实例。保留婚姻关系和其他伴侣，与召唤共用请求保护。
 - **关闭 / Escape**：关闭窗口；未点击保存的名字输入不会提交。
 
-窗口需要 `Enabled=1`；设置优先伴侣还需要 `IgnoreExistingMarriageOnCommit=1`。自定义名字也会显示在伴侣美容选择列表中。游戏中的名字采用客户端实例显示名，已打开的交互界面可能需要关闭后重新打开才能刷新；对象尚未出场时，会在召唤后应用。
+伴侣操作需要 `Enabled=1`，设置优先伴侣还需要 `IgnoreExistingMarriageOnCommit=1`。自定义名字也会显示在伴侣美容选择列表中。游戏中的名字采用客户端实例显示名，已打开的交互界面可能需要关闭后重新打开才能刷新；对象尚未出场时，会在召唤后应用。
 
 管理窗口可直接发起召唤或收回，无需先进入原版交互。新建实例时使用原版同行出场方式，在当前角色附近寻找出场位置；仍沿用游戏自身检查，不能保证所有地点都允许出场。已经在场的伴侣会复用现有实例，不能把它当作传送到身边。无已婚对象、入口不兼容或上一条请求尚未处理时，两个按钮均不可用。收回仍可能被游戏当前场景或交互状态拒绝，异步移除时需等待游戏处理完成，再重新召唤。不同主角与场景下的出场、移除及跟随效果仍以实际行为为准。
 
-可在插件旁的 `CohabitationGateExperiment.ini` 的已有 `[UI]` 分区修改管理热键，例如：
+可在管理窗口左侧选择「键盘快捷键」，直接录制新的开窗按键。例如按住 Ctrl 和 F9，全部松开后确认，窗口会把结果写入 `CohabitationGateExperiment.ini` 的 `[UI]` 分区：
 
 ```ini
 [UI]
 ManagerHotkey=Ctrl+F9
 ```
 
-支持 `F1`～`F24`、`A`～`Z`、`0`～`9`，以及 `Insert`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、`Pause`、`ScrollLock`、`NumLock`、`Space`、`Tab`、`Backspace`、`Escape`。可加 `Ctrl`、`Alt`、`Shift`，如 `F9`、`Alt+M`、`Ctrl+Shift+F8`；不区分大小写，修饰键必须与配置一致。修改后约 **5 秒**生效，旧热键不再响应，窗口标题同步显示新热键。旧配置缺少该项或填写无效时使用 `F8`。
+支持一个主键（如 `F1`～`F24`、字母、数字、方向键等），可加 `Ctrl`、`Alt`、`Shift`。在窗口保存后立即生效。旧配置缺少该项或填写无效时使用 `F8`。
 
 名字统一保存在插件旁的 `CohabitationGateExperiment.ini` 的 `[PartnerNames]` 分区，不新增配置文件。按当前可操作角色、NPC 保存键和角色模板编号区分，重启、读档后自动恢复；相同三项编号的其他存档也会沿用该名字。名字不写入原版存档；关闭总开关会还原当前实例的显示名，但保留自定义配置，重新开启后继续应用。
 
 窗口打开后如果切换角色、读档或婚姻列表发生变化，会禁用操作并提示重新打开。游戏更新后无法核对名字接口时，改名按钮会禁用，优先选择功能仍可使用。
 
+## 手柄操作
+
+按下左摇杆和右肩键（**LS + RB**）打开伴侣管理。两个弹窗支持 Xbox 手柄和能以 XInput 模式连接的手柄。
+
+- 用方向键或左摇杆移动金色焦点框。列表中的金色标记表示当前选中的伴侣。
+- 美容列表里按 **A** 进入美容。管理列表里用 **上 / 下** 选人，按 **左** 到左侧设置，按 **右** 或 **A** 到操作区，再按 **A** 执行当前按钮。
+- 在操作区按 **B** 回到原来选中的伴侣，再按 **B** 关闭窗口。处在设置弹窗或输入框时，**B** 先退出当前层。
+- 改名时，将焦点移到名字框后按 **A**，用实体键盘输入。按 **A** 或 **B** 退出输入并保留草稿，再选择「保存名字」确认。
+
+在管理窗口左侧选择「手柄快捷键」，可以开始录制或直接停用。录制时按下单键或组合，全部松开后再确认。点按 **B** 取消录制，单独绑定 **B** 时按住至少 0.6 秒再松开。使用含扳机的快捷键开窗时，把扳机按到六成以上，只按绑定中的按键并保持约 0.15 秒。
+
+## 功能设置
+
+在伴侣管理右上方打开「功能设置」，可编辑 `[Experiment]`、`[Conditions]` 和 `[Relationships]` 下的功能开关。每次切换立即写入 `CohabitationGateExperiment.ini` 并刷新插件设置。关闭总开关后，仍可用管理快捷键打开设置并重新启用。
+
+用鼠标悬停，或用手柄、键盘把焦点移到开关上，即可在下方看到该功能的说明。
+
 ## 弹窗语言
 
-伴侣管理和伴侣美容选择窗口顶部都有“语言 / Language”下拉框，可以选择“简体中文”或“English”。两个窗口共用设置，切换后立即更新标题、按钮和提示，并保留选中对象、列表位置及尚未保存的名字输入。切换只影响插件界面，伴侣原名、自定义名字和游戏语言保持原样。
+伴侣管理和伴侣美容选择窗口都有“语言 / Language”下拉框，可以选择“简体中文”或“English”。两个窗口共用设置，切换后立即更新标题、按钮和提示，并保留选中对象、列表位置及尚未保存的名字输入。切换只影响插件界面，伴侣原名、自定义名字和游戏语言保持原样。
 
 语言保存在现有 `CohabitationGateExperiment.ini`，不新增配置文件：
 
@@ -78,7 +97,7 @@ Language=zh-CN
 
 - Windows x64，以及包含对应恋爱 / 婚姻系统的游戏内容。
 - 兼容的 x64 ASI Loader。本项目使用过 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) 的 x64 `winmm.dll`。
-- 当前源码已在游戏 EXE **1.0.0.3840** 上验证选中伴侣请求、F8 改名、原名查询和归家补召唤入口的定位与启动。v0.1.6 发布检查使用 1.0.0.3663，v0.1.4 发布检查使用 1.0.0.3527 / Steam build 26423880。
+- v0.1.8 通过游戏 EXE **1.0.0.3850** 的离线检查，覆盖伴侣名字、召唤、收回、归家和读档同行恢复入口。v0.1.7 使用 1.0.0.3840，v0.1.6 使用 1.0.0.3663，v0.1.4 使用 1.0.0.3527 / Steam build 26423880。
 
 插件在启动时自动查找函数并检查结构。地址移动和部分虚表槽位变化可以自动处理；函数改名、逻辑或编译方式变化仍可能需要更新补丁。无法确认目标时停止对应功能，不强行写入未知位置。
 
@@ -86,12 +105,12 @@ Language=zh-CN
 
 ### 1. 下载发布文件
 
-从 [v0.1.7 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.7) 下载所需附件。
+从 [v0.1.8 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.8) 下载所需附件。首次安装可以下载 [完整安装包](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/Harem-Partner-Manager-0.1.8.zip)。
 
-- 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/CohabitationGateExperiment.asi)
-- 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/CohabitationGateExperiment.ini)
-- 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.7/winmm.dll)
-- 附件中的 `MinHook-LICENSE.txt` 和 `Ultimate-ASI-Loader-LICENSE.txt` 为第三方许可证，再分发时一并保留。
+- 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.asi)
+- 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.ini)
+- 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/winmm.dll)
+- 完整安装包包含 `DearImGui-LICENSE.txt`、`MinHook-LICENSE.txt` 和 `Ultimate-ASI-Loader-LICENSE.txt`，再分发时一并保留。
 
 
 ### 2. 退出游戏并备份存档
@@ -123,7 +142,7 @@ Crimson Desert/
 
 ## 配置说明
 
-所有开关使用 `1` 开启、`0` 关闭；`PreferredPartnerKey` 是对象编号，`Language` 是语言代码，`ManagerHotkey` 是管理窗口热键。`Enabled` 控制全部功能。开关、优先编号、语言和热键约每 **5 秒**重新读取；在弹窗内操作会立即生效并保存。手动编辑 `[PartnerNames]` 后需重启插件，建议通过管理窗口修改名字。
+所有开关使用 `1` 开启、`0` 关闭；`PreferredPartnerKey` 是对象编号，`Language` 是语言代码，`ManagerHotkey` 是管理窗口键盘热键。`Enabled` 控制全部功能。开关、优先编号、语言和热键约每 **5 秒**重新读取；在弹窗内操作会立即生效并保存。手动编辑 `[PartnerNames]` 后需重启插件，建议通过管理窗口修改名字。
 
 升级时退出游戏、只替换 ASI，保留已有 INI。下次启动会根据插件内置默认配置自动补齐缺失的分区、配置项和说明，无需手动复制新增键。已有值（含 0、空值和无效值）、注释、自定义热键及名字始终保留；配置完整时不改写。日志 `CONFIG UPDATED` 表示补入了缺失项。
 
@@ -161,6 +180,7 @@ SpawnAllPartners=1
 [UI]
 ; 管理窗口热键：F9、Ctrl+F8、Alt+M 等；缺失或无效时使用 F8。
 ManagerHotkey=F8
+ManagerGamepadShortcut=LS+RB
 ; zh-CN 简体中文；en-US English。
 Language=zh-CN
 
@@ -175,7 +195,7 @@ Language=zh-CN
 | 分区 | 配置项 | 附件默认值 | 开启或设置后的作用 |
 | --- | --- | --- | --- |
 | `Experiment` | `Enabled` | `1` | 启用下方所选功能；设为 `0` 关闭全部覆盖 |
-| `Conditions` | `IgnoreFriendlyLevel` | `1` | 按虚拟高等级判断好感度门槛，实际好感度不变 |
+| `Conditions` | `IgnoreFriendlyLevel` | `1` | 按虚拟高等级判断好感度门槛，实际好感度不变。开启后，商人好感度相关物品会出错 |
 | `Conditions` | `IgnoreMarriageable` | `1` | 绕过对方是否可结婚的判断 |
 | `Conditions` | `IgnoreLivingTogether` | `1` | 绕过已有同居对象的入口限制 |
 | `Conditions` | `IgnoreAffinityLevel` | `1` | 按虚拟高等级判断亲密度门槛，实际亲密度不变 |
@@ -185,6 +205,7 @@ Language=zh-CN
 | `Relationships` | `BeautyPartnerPicker` | `1` | 点击伴侣美容后显示插件选择窗口，支持双击、确定和取消 |
 | `UI` | `Language` | `zh-CN` | 两个弹窗共用界面语言，可设置为 `zh-CN` 或 `en-US` |
 | `UI` | `ManagerHotkey` | `F8` | 管理窗口热键，支持单键及 Ctrl / Alt / Shift 组合，约 5 秒刷新 |
+| `UI` | `ManagerGamepadShortcut` | `LS+RB` | 管理窗口手柄快捷键，采用 Xbox 键名。可在窗口录制，`0` 关闭 |
 | `Relationships` | `SpawnAllPartners` | `1` | 全员召唤 / 收回，并在读档时分别恢复已保存为同行的伴侣 |
 
 多人同行恢复需要 `Enabled=1`、`SpawnAllPartners=1`，并在加载日志中看到 `PARTNER RESTORE HOOK INSTALLED` 和 `PartnerRestoreActive=1`。先对需要跟随的伴侣分别选择“结伴同行”并保存，再读档；选择“等待”的对象保持原状态。读档后日志 `PARTNER RESTORE` 中的 `followRequests` 表示原版请求恢复同行的人数，实际出场和跟随仍需游戏内确认。入口无法兼容时会记录 `PARTNER RESTORE UNAVAILABLE` 并保留原版恢复行为。游戏已读档后才开启开关，需要重新读档才能触发。
@@ -227,6 +248,7 @@ cd CrimsonDesert
 build/
 ├── CohabitationGateExperiment.asi
 ├── CohabitationGateExperiment.ini
+├── DearImGui-LICENSE.txt
 └── MinHook-LICENSE.txt
 ```
 
@@ -240,11 +262,12 @@ config/       带中文注释的默认配置
 docs/         实现原理、验证记录和依赖来源
 tests/        独立原生窗口、配置持久化和离线定位回归
 evidence/     历史插件日志摘录
-vendor/       MinHook 必要源码与上游许可证
+vendor/       MinHook 和 Dear ImGui 源码与上游许可证
 build.cmd     Windows x64 构建脚本
 ```
 
 - [MinHook](https://github.com/TsudaKageyu/minhook) v1.3.4 静态编译进插件，上游及 HDE 许可证见 [vendor/minhook/LICENSE.txt](vendor/minhook/LICENSE.txt)。二进制分发需保留 `MinHook-LICENSE.txt`。
+- Dear ImGui 同样静态编译进 ASI。分发二进制时一并保留 `DearImGui-LICENSE.txt`。 [上游许可证](vendor/imgui/LICENSE.txt)
 - Release 附带 Ultimate ASI Loader v10.0.2 的 x64 `winmm.dll` 和 MIT 许可证，源码仓库不跟踪该二进制，`build.cmd` 也不会生成它。
 - 本仓库不包含游戏资源、游戏二进制、第三方存档、存档密钥或私有研究工具。
 

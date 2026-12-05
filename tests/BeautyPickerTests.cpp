@@ -117,10 +117,17 @@ void CALLBACK driveBeauty(HWND window,UINT,UINT_PTR timer,DWORD) {
     assert(SendDlgItemMessageW(window,100,LB_GETCURSEL,0,0)==20 && data->selected==-1);
     SetFocus(GetDlgItem(window,UiLanguageComboId));SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDOK,0),0);
     assert(IsWindow(window) && data->selected==-1 && nativeEditorCalls==0);
+    ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,100,IDOK);
+    assert(SendDlgItemMessageW(window,UiLanguageComboId,CB_GETDROPPEDSTATE,0,0));
+    ApplyDialogGamepadAction(window,UiGamepadAction::Cancel,100,IDOK);
+    assert(IsWindow(window) && !SendDlgItemMessageW(window,UiLanguageComboId,CB_GETDROPPEDSTATE,0,0));
     SetFocus(GetDlgItem(window,100));
-    if(finishMode==0)SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDOK,BN_CLICKED),0);
-    else if(finishMode==1)SendMessageW(window,WM_COMMAND,MAKEWPARAM(100,LBN_DBLCLK),0);
-    else SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDCANCEL,BN_CLICKED),0);
+    if(finishMode==0) {
+        ApplyDialogGamepadAction(window,UiGamepadAction::Down,100,IDOK);
+        assert(SendDlgItemMessageW(window,100,LB_GETCURSEL,0,0)==21);
+        ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,100,IDOK);
+    } else if(finishMode==1)SendMessageW(window,WM_COMMAND,MAKEWPARAM(100,LBN_DBLCLK),0);
+    else ApplyDialogGamepadAction(window,UiGamepadAction::Cancel,100,IDOK);
 }
 INT_PTR CALLBACK testBeautyDialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     const auto handled=dialog(window,message,wp,lp);
@@ -132,13 +139,14 @@ void testBeautyFlow() {
         assert(SaveUiLanguage(UiLanguage::Chinese));Choice data=previewChoices();const auto layout=beautyLayout();
         const auto result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),
             nullptr,testBeautyDialog,reinterpret_cast<LPARAM>(&data));
-        assert(result==(finishMode==2?IDCANCEL:IDOK));assert(data.selected==(finishMode==2?-1:20));
+        assert(result==(finishMode==2?IDCANCEL:IDOK));
+        assert(data.selected==(finishMode==2?-1:finishMode==0?21:20));
         assert(nativeEditorCalls==0);
     }
     assert(SaveUiLanguage(UiLanguage::Chinese));
     assert(ReadPartnerOriginalName({},0)==L"伴侣 1");assert(SaveUiLanguage(UiLanguage::English));
     assert(ReadPartnerOriginalName({},0)==L"Partner 1");
-    puts("PASS: beauty language sync/reload, names/duplicates/fallbacks, selection/scroll, failed-save rollback, confirm/double-click/cancel.");
+    puts("PASS: beauty language sync/reload, names/duplicates/fallbacks, selection/scroll, failed-save rollback, gamepad selection/confirm/cancel and mouse double-click.");
 }
 }
 
@@ -165,9 +173,8 @@ int wmain(int argc,wchar_t** argv) {
     const bool preview=argc>1 && !wcscmp(argv[1],L"--preview");
 #endif
     if(preview) {
-        Choice data=previewChoices();const auto layout=beautyLayout();
-        assert(DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),
-            nullptr,dialog,reinterpret_cast<LPARAM>(&data))!=-1);
+        Choice data=previewChoices();
+        assert(showBeautyImGui(nullptr,data)!=-1);
     } else {testPlayerContext();testCharacterNameLookup();testBeautyFlow();}
     DeleteFileW(testIni.c_str());puts("All beauty picker tests passed.");return 0;
 }

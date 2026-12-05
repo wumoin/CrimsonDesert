@@ -1,6 +1,7 @@
 // 自动定位关系和种族条件，按 INI 覆盖结果；不修改游戏文件或存档数据。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -11,18 +12,19 @@
 #include "UiLanguage.h"
 #include "ConfigDefaults.h"
 #include "PartnerSummon.h"
+#include "PluginFeatures.h"
 
 namespace {
 // 引擎使用 0=满足、1=不满足、2=上下文不可用，不能使用普通 bool 代替。
 using Evaluate = std::uint8_t(__fastcall*)(void*, void*, std::uint8_t);
 constexpr unsigned conditionCount = static_cast<unsigned>(ConditionKind::Count);
-constexpr const wchar_t* keys[] = {
-    L"IgnoreFriendlyLevel", L"IgnoreMarriageable", L"IgnoreLivingTogether", L"IgnoreAffinityLevel", L"IgnoreTribe"
+constexpr PluginFeature conditionFeatures[] = {
+    PluginFeature::Friendly,PluginFeature::Marriageable,PluginFeature::LivingTogether,PluginFeature::Affinity,PluginFeature::Tribe
 };
 constexpr const char* labels[] = {
     "CheckFriendlyLevel", "IsMarriageable", "HasLivingTogether", "CheckAffinityLevel", "CheckTribe"
 };
-static_assert(sizeof(keys) / sizeof(keys[0]) == conditionCount);
+static_assert(sizeof(conditionFeatures) / sizeof(conditionFeatures[0]) == conditionCount);
 static_assert(sizeof(labels) / sizeof(labels[0]) == conditionCount);
 Evaluate originals[conditionCount] = {};
 ConditionTarget targets[conditionCount] = {};
@@ -30,6 +32,8 @@ HMODULE self = nullptr;
 volatile LONG activeConditions = 0;
 wchar_t logPath[MAX_PATH] = {}, iniPath[MAX_PATH] = {};
 SRWLOCK settingsLock=SRWLOCK_INIT;
+std::atomic<bool> settingsChanged{false};
+void requestSettingsReload(){settingsChanged=true;}
 
 struct Settings {
     bool enabled = false;
@@ -43,16 +47,13 @@ struct Settings {
 
 Settings readSettings() {
     Settings settings;
-    settings.beautyPicker = GetPrivateProfileIntW(L"Relationships", L"BeautyPartnerPicker", 0, iniPath) != 0;
-    settings.enabled = GetPrivateProfileIntW(L"Experiment", L"Enabled", 0, iniPath) != 0;
-    settings.ignoreExistingMarriageOnCommit = GetPrivateProfileIntW(
-        L"Relationships", L"IgnoreExistingMarriageOnCommit", 0, iniPath) != 0;
+    settings.beautyPicker=ReadPluginFeature(iniPath,PluginFeature::BeautyPicker);
+    settings.enabled=ReadPluginFeature(iniPath,PluginFeature::Enabled);
+    settings.ignoreExistingMarriageOnCommit=ReadPluginFeature(iniPath,PluginFeature::MarriageCommit);
     settings.preferredPartnerKey=GetPrivateProfileIntW(L"Relationships",L"PreferredPartnerKey",0,iniPath);
-    settings.spawnAllPartners=GetPrivateProfileIntW(L"Relationships",L"SpawnAllPartners",0,iniPath)!=0;
+    settings.spawnAllPartners=ReadPluginFeature(iniPath,PluginFeature::SpawnAll);
     for (unsigned i = 0; i < conditionCount; ++i) {
-        // 保持旧配置的行为：缺少子开关时只启用同居覆盖，其他条件不动。
-        const int fallback = i == static_cast<unsigned>(ConditionKind::LivingTogether) ? 1 : 0;
-        if (GetPrivateProfileIntW(L"Conditions", keys[i], fallback, iniPath) != 0)
+        if (ReadPluginFeature(iniPath,conditionFeatures[i]))
             settings.requested |= 1L << i;
     }
     return settings;
@@ -147,7 +148,7 @@ DWORD WINAPI run(void*) {
     wcscpy_s(iniPath, logPath);
     dot = wcsrchr(iniPath, L'.');
     wcscpy_s(dot, MAX_PATH - (dot - iniPath), L".ini");
-    log("Plugin loaded. v0.1.7 compatibility update for game 1.0.0.3840.");
+    log("Plugin loaded. v0.1.8 partner manager and controller update.");
 
     // 全部定位成功才安装；配置暂时关闭的条件也先定位，便于运行中切换。
     for (unsigned i = 0; i < conditionCount; ++i) {
@@ -178,7 +179,7 @@ DWORD WINAPI run(void*) {
     } else if(config.changed) {
         char message[192];sprintf_s(message,"CONFIG UPDATED: addedKeys=%u addedSections=%u; existing values, comments and partner names preserved.",config.addedKeys,config.addedSections);log(message);
     }
-    ConfigurePartnerManager(iniPath,&savePreferredPartner,log);
+    ConfigurePartnerManager(iniPath,&savePreferredPartner,log,&requestSettingsReload);
 
     // 安装期间维持原版行为；任一槽安装失败时撤回之前安装的槽。
     unsigned installed = 0;
@@ -208,7 +209,7 @@ DWORD WINAPI run(void*) {
     for (;;) {
         PollPartnerManager();
         const auto now=GetTickCount64();
-        if(now<nextSettings){Sleep(50);continue;}
+        if(!settingsChanged.exchange(false) && now<nextSettings){Sleep(50);continue;}
         nextSettings=now+5000;
         ReloadUiLanguage();
         ReloadPartnerManagerHotkey();

@@ -12,7 +12,7 @@ struct PartnerNameTarget {
 bool FindPartnerNameTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerNameTarget& target,const char** error=nullptr);
 
 using SavePreferredPartner = bool(*)(DWORD);
-void ConfigurePartnerManager(const wchar_t* iniPath,SavePreferredPartner save,PluginLog log);
+void ConfigurePartnerManager(const wchar_t* iniPath,SavePreferredPartner save,PluginLog log,void(*settingsChanged)()=nullptr);
 void InstallPartnerManager(HMODULE module,const MarriageCommitTarget& marriage);
 void SetPartnerManagerEnabled(bool enabled,bool preferenceEnabled);
 void ReloadPartnerManagerHotkey();

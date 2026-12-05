@@ -1,13 +1,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include "PartnerManager.h"
+#include "UiGamepad.h"
+#include "UiImGui.h"
 #include "UiLanguage.h"
 #include "PartnerHotkey.h"
 #include "PartnerSummon.h"
+#include "PluginFeatures.h"
+#include "../vendor/imgui/imgui_internal.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cwctype>
 #include <map>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -15,8 +21,21 @@
 namespace {
 constexpr WORD listId=100, preferenceId=101, automaticId=102, nameId=103;
 constexpr WORD saveNameId=104, resetNameId=105, statusId=106, preferenceTextId=107, originalNameId=108;
-constexpr WORD summonId=109,recallId=110;
+constexpr WORD summonId=109,recallId=110,featureSettingsId=111,featureFirstId=300;
 constexpr unsigned maxNameLength=30;
+struct FeatureText {UiText label,description;};
+constexpr FeatureText featureText[]={
+    {UiText::FeatureEnabled,UiText::FeatureEnabledDetail},
+    {UiText::FeatureFriendly,UiText::FeatureFriendlyDetail},
+    {UiText::FeatureMarriageable,UiText::FeatureMarriageableDetail},
+    {UiText::FeatureLivingTogether,UiText::FeatureLivingTogetherDetail},
+    {UiText::FeatureAffinity,UiText::FeatureAffinityDetail},
+    {UiText::FeatureTribe,UiText::FeatureTribeDetail},
+    {UiText::FeatureMarriageCommit,UiText::FeatureMarriageCommitDetail},
+    {UiText::FeatureBeautyPicker,UiText::FeatureBeautyPickerDetail},
+    {UiText::FeatureSpawnAll,UiText::FeatureSpawnAllDetail}
+};
+static_assert(std::size(featureText)==static_cast<unsigned>(PluginFeature::Count));
 using NameId=std::tuple<std::uint16_t,DWORD,std::uint16_t>;
 std::map<NameId,std::wstring> names;
 SRWLOCK namesLock=SRWLOCK_INIT;
@@ -24,6 +43,7 @@ MarriageCommitTarget marriage{};
 PartnerNameTarget nativeNames{};
 PluginLog logger=nullptr;
 SavePreferredPartner savePreference=nullptr;
+void(*notifySettingsChanged)()=nullptr;
 std::wstring settingsPath;
 volatile LONG enabled=0,preferenceEnabled=0;
 std::atomic<HWND> gameWindow{nullptr},managerWindow{nullptr};
@@ -31,17 +51,48 @@ constexpr wchar_t previousProcProperty[]=L"CohabitationGateExperiment.PartnerMan
 UINT dispatchMessage=0;
 std::atomic<bool> uiReady{false};
 bool keyWasDown=false;
+UiGamepad managerGamepad;
+std::atomic<GamepadShortcut> managerShortcut{DefaultGamepadShortcut};
+std::mutex shortcutLock;
 PartnerHotkey polledHotkey{};
 bool hotkeyConfigValid=true;
+bool shortcutConfigValid=true;
 ULONGLONG lastUpdate=0;
 
 std::wstring managerTitle(UiLanguage language=GetUiLanguage()) {
     return std::wstring(UiString(UiText::ManagerTitle,language))+L" · "+PartnerHotkeyLabel();
 }
-std::string hotkeyLogLabel() {
-    const auto label=PartnerHotkeyLabel();std::string result;
+std::string hotkeyLogLabel(bool gamepad=false) {
+    const auto label=gamepad?GamepadShortcutText(managerShortcut.load()):PartnerHotkeyLabel();std::string result;
     for(const auto character:label)result+=static_cast<char>(character); // 热键标签只包含 ASCII。
     return result;
+}
+void reloadGamepadShortcut() {
+    const std::lock_guard<std::mutex> lock(shortcutLock);
+    wchar_t value[128]{};
+    const auto length=GetPrivateProfileStringW(L"UI",L"ManagerGamepadShortcut",DefaultGamepadShortcutText,
+        value,static_cast<DWORD>(std::size(value)),settingsPath.c_str());
+    GamepadShortcut parsed=DefaultGamepadShortcut;
+    const bool valid=length<std::size(value)-1 && ParseGamepadShortcut(value,parsed);
+    const auto previous=managerShortcut.exchange(parsed);
+    if(logger && (previous!=parsed || valid!=shortcutConfigValid)) {
+        const auto line=valid?std::string("PARTNER MANAGER GAMEPAD CONFIG: ManagerGamepadShortcut=")+hotkeyLogLabel(true):
+            std::string("PARTNER MANAGER GAMEPAD CONFIG: invalid ManagerGamepadShortcut; using LS+RB.");
+        logger(line.c_str());
+    }
+    shortcutConfigValid=valid;
+}
+bool saveGamepadShortcut(GamepadShortcut shortcut) {
+    const std::lock_guard<std::mutex> lock(shortcutLock);
+    if(!WritePrivateProfileStringW(L"UI",L"ManagerGamepadShortcut",GamepadShortcutText(shortcut).c_str(),settingsPath.c_str()))return false;
+    managerShortcut=shortcut;
+    shortcutConfigValid=true;
+    return true;
+}
+bool saveFeature(PluginFeature feature,bool value) {
+    if(!WritePluginFeature(settingsPath.c_str(),feature,value))return false;
+    if(notifySettingsChanged)notifySettingsChanged();
+    return true;
 }
 
 bool read(void* out,const void* at,std::size_t size) {
@@ -249,7 +300,7 @@ void control(std::vector<BYTE>& out,DWORD style,short x,short y,short w,short h,
 }
 std::vector<BYTE> dialogLayout() {
     std::vector<BYTE> layout;
-    dword(layout,WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT);dword(layout,0);word(layout,16);
+    dword(layout,WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT);dword(layout,0);word(layout,17);
     word(layout,0);word(layout,0);word(layout,360);word(layout,371);word(layout,0);word(layout,0);text(layout,managerTitle().c_str());
     word(layout,10);text(layout,L"Microsoft YaHei UI");
     control(layout,0,152,10,90,14,UiLanguageLabelId,0x82,UiString(UiText::LanguageLabel));
@@ -266,9 +317,77 @@ std::vector<BYTE> dialogLayout() {
     control(layout,WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,56,275,292,20,nameId,0x81,L"");
     control(layout,WS_TABSTOP|BS_DEFPUSHBUTTON,12,302,104,22,saveNameId,0x80,UiString(UiText::SaveName));
     control(layout,WS_TABSTOP,126,302,104,22,resetNameId,0x80,UiString(UiText::ResetName));
-    control(layout,0,12,333,251,25,statusId,0x82,UiString(UiText::StatusDefault));
+    control(layout,0,12,333,144,28,statusId,0x82,UiString(UiText::StatusDefault));
+    control(layout,WS_TABSTOP,162,336,107,22,featureSettingsId,0x80,UiString(UiText::FeatureSettings));
     control(layout,WS_TABSTOP,278,336,70,22,IDCANCEL,0x80,UiString(UiText::Close));
     return layout;
+}
+
+void showWindowsFeatureSettings(HWND owner) {
+    static constexpr WORD descriptionId=featureFirstId-1;
+    static constexpr WORD friendlyWarningId=featureFirstId-2;
+    std::vector<BYTE> layout;
+    dword(layout,WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT);dword(layout,0);
+    word(layout,static_cast<WORD>(std::size(featureText)+4));
+    word(layout,0);word(layout,0);word(layout,308);word(layout,290);word(layout,0);word(layout,0);
+    text(layout,UiString(UiText::FeatureSettings));word(layout,10);text(layout,L"Microsoft YaHei UI");
+    constexpr auto friendly=static_cast<WORD>(PluginFeature::Friendly);
+    for(WORD index=0;index<std::size(featureText);++index) {
+        const auto y=static_cast<short>(10+index*19+(index>friendly?24:0));
+        control(layout,WS_TABSTOP|BS_AUTOCHECKBOX,14,y,280,16,
+            static_cast<WORD>(featureFirstId+index),0x80,UiString(featureText[index].label));
+        if(index==friendly)control(layout,0,26,static_cast<short>(y+16),268,22,
+            friendlyWarningId,0x82,UiString(UiText::FeatureFriendlyWarning));
+    }
+    control(layout,0,14,207,280,42,descriptionId,0x82,UiString(featureText[0].description));
+    control(layout,0,14,256,201,30,statusId,0x82,UiString(UiText::FeatureHelp));
+    control(layout,WS_TABSTOP,219,256,75,21,IDCANCEL,0x80,UiString(UiText::Close));
+    struct FeatureDialogInput {
+        UiGamepad gamepad;
+        int shown=featureFirstId,focused=0;
+        POINT cursor{};
+    } input;
+    DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),owner,
+        [](HWND window,UINT message,WPARAM wp,LPARAM lp)->INT_PTR {
+            if(message==WM_INITDIALOG) {
+                SetWindowLongPtrW(window,DWLP_USER,lp);
+                for(WORD index=0;index<std::size(featureText);++index)
+                    CheckDlgButton(window,featureFirstId+index,ReadPluginFeature(settingsPath.c_str(),static_cast<PluginFeature>(index))?BST_CHECKED:BST_UNCHECKED);
+                SetTimer(window,UiGamepadTimer,UiGamepadInterval,nullptr);
+                CenterUiDialog(window,GetParent(window));
+                return TRUE;
+            }
+            if(message==WM_TIMER && wp==UiGamepadTimer) {
+                auto* input=reinterpret_cast<FeatureDialogInput*>(GetWindowLongPtrW(window,DWLP_USER));
+                PollDialogGamepad(window,input->gamepad,0,0);
+                if(GetForegroundWindow()!=window)return TRUE;
+                const int focused=GetDlgCtrlID(GetFocus());
+                int candidate=focused!=input->focused?focused:input->shown;
+                input->focused=focused;
+                POINT cursor{};
+                if(GetCursorPos(&cursor) && (cursor.x!=input->cursor.x || cursor.y!=input->cursor.y)) {
+                    input->cursor=cursor;
+                    ScreenToClient(window,&cursor);
+                    const int hovered=GetDlgCtrlID(ChildWindowFromPointEx(window,cursor,CWP_SKIPINVISIBLE|CWP_SKIPDISABLED));
+                    if(hovered>=featureFirstId && hovered<featureFirstId+static_cast<int>(std::size(featureText)))candidate=hovered;
+                }
+                if(candidate>=featureFirstId && candidate<featureFirstId+static_cast<int>(std::size(featureText)) && candidate!=input->shown) {
+                    SetDlgItemTextW(window,descriptionId,UiString(featureText[candidate-featureFirstId].description));
+                    input->shown=candidate;
+                }
+                return TRUE;
+            }
+            if(message==WM_CLOSE || (message==WM_COMMAND && LOWORD(wp)==IDCANCEL)){EndDialog(window,IDCANCEL);return TRUE;}
+            if(message!=WM_COMMAND || HIWORD(wp)!=BN_CLICKED)return FALSE;
+            const WORD id=LOWORD(wp);
+            if(id<featureFirstId || id>=featureFirstId+std::size(featureText))return FALSE;
+            const auto feature=static_cast<PluginFeature>(id-featureFirstId);
+            const bool checked=IsDlgButtonChecked(window,id)==BST_CHECKED;
+            const bool saved=saveFeature(feature,checked);
+            if(!saved)CheckDlgButton(window,id,checked?BST_UNCHECKED:BST_CHECKED);
+            SetDlgItemTextW(window,statusId,UiString(saved?UiText::FeatureHelp:UiText::ConfigSaveFailed));
+            return TRUE;
+        },reinterpret_cast<LPARAM>(&input));
 }
 struct ManagerDialog {
     PartnerUiContext context;
@@ -277,6 +396,7 @@ struct ManagerDialog {
     DWORD preferred=0;
     bool stale=false;
     UiText status=UiText::StatusDefault;
+    UiGamepad gamepad{};
 };
 void setStatus(HWND window,UiText message) {
     if(auto* data=reinterpret_cast<ManagerDialog*>(GetWindowLongPtrW(window,DWLP_USER)))data->status=message;
@@ -324,14 +444,15 @@ void updatePartnerActionState(HWND window,const ManagerDialog& data) {
     EnableWindow(GetDlgItem(window,summonId),available && IsPartnerSummonReady());
     EnableWindow(GetDlgItem(window,recallId),available && IsPartnerRecallReady());
 }
-void updateSelection(HWND window,ManagerDialog& data) {
+void updateSelection(HWND window,ManagerDialog& data,bool updateName=true) {
     const auto selected=SendDlgItemMessageW(window,listId,LB_GETCURSEL,0,0);
     data.selected=selected>=0 && static_cast<std::size_t>(selected)<data.partners.size()?static_cast<int>(selected):-1;
     const bool valid=data.selected>=0 && !data.stale && InterlockedCompareExchange(&enabled,0,0);
     EnableWindow(GetDlgItem(window,preferenceId),valid && InterlockedCompareExchange(&preferenceEnabled,0,0));
-    EnableWindow(GetDlgItem(window,automaticId),!data.stale && InterlockedCompareExchange(&preferenceEnabled,0,0));
+    EnableWindow(GetDlgItem(window,automaticId),!data.stale && InterlockedCompareExchange(&enabled,0,0) && InterlockedCompareExchange(&preferenceEnabled,0,0));
     for(const auto id:{nameId,saveNameId,resetNameId})EnableWindow(GetDlgItem(window,id),valid && nativeNames.assign);
     updatePartnerActionState(window,data);
+    if(!updateName)return;
     updateOriginalName(window,data);
     if(data.selected<0){SetDlgItemTextW(window,nameId,L"");return;}
     const auto& partner=data.partners[static_cast<std::size_t>(data.selected)];
@@ -339,16 +460,50 @@ void updateSelection(HWND window,ManagerDialog& data) {
     const auto value=customName(data.context.playable,partner);
     SetDlgItemTextW(window,nameId,(value.empty()?original:value).c_str());
 }
-bool verifyContext(HWND window,ManagerDialog& data) {
+bool verifyContext(ManagerDialog& data) {
+    if(data.stale)return false;
     PartnerUiContext current{};std::vector<BeautyPartnerOption> partners;
-    if(!InterlockedCompareExchange(&enabled,0,0) || !ReadPartnerUiContext(current) || current.actor!=data.context.actor ||
+    if(!ReadPartnerUiContext(current) || current.actor!=data.context.actor ||
         current.component!=data.context.component || current.playable!=data.context.playable ||
         !ReadBeautyPartners(current.component,current.playable,partners) || partners.size()!=data.partners.size() ||
         !std::equal(partners.begin(),partners.end(),data.partners.begin(),[](const auto& a,const auto& b){return a.key==b.key && a.character==b.character;})) {
-        data.stale=true;updateSelection(window,data);setStatus(window,UiText::ContextChanged);return false;
+        data.stale=true;data.status=UiText::ContextChanged;return false;
     }
     return true;
 }
+bool verifyContext(HWND window,ManagerDialog& data) {
+    if(verifyContext(data))return true;
+    updateSelection(window,data);setStatus(window,data.status);return false;
+}
+
+WORD applyManagerAction(ManagerDialog& data,WORD id,std::wstring value={}) {
+    if(!verifyContext(data))return 0;
+    if(!InterlockedCompareExchange(&enabled,0,0)){data.status=UiText::FeatureDisabledNotice;return 0;}
+    if(id==summonId || id==recallId) {
+        if(data.selected<0)return 0;
+        if(!(id==summonId?IsPartnerSummonReady():IsPartnerRecallReady())){data.status=UiText::SummonUnavailable;return 0;}
+        if(IsPartnerSummonBusy()){data.status=UiText::SummonBusy;return 0;}
+        return id;
+    }
+    if(id==preferenceId || id==automaticId) {
+        if(!InterlockedCompareExchange(&preferenceEnabled,0,0)){data.status=UiText::PreferenceNeedsCommit;return 0;}
+        if(id==preferenceId && data.selected<0)return 0;
+        const DWORD key=id==automaticId?0:data.partners[static_cast<std::size_t>(data.selected)].key;
+        if(!savePreference || !savePreference(key)){data.status=UiText::ConfigSaveFailed;return 0;}
+        data.preferred=key;
+        data.status=key?UiText::PreferredSaved:UiText::AutomaticSaved;
+        return 0;
+    }
+    if(data.selected<0 || !nativeNames.assign)return 0;
+    const auto& partner=data.partners[static_cast<std::size_t>(data.selected)];
+    if(id==saveNameId && !normalizeName(value)){data.status=UiText::InvalidName;return 0;}
+    if(id==resetNameId)value.clear();
+    if(!saveName(data.context.playable,partner,value)){data.status=UiText::ConfigSaveFailed;return 0;}
+    applyNames();
+    data.status=id==resetNameId?UiText::NameReset:UiText::NameSaved;
+    return 0;
+}
+
 INT_PTR CALLBACK managerDialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     auto* data=reinterpret_cast<ManagerDialog*>(GetWindowLongPtrW(window,DWLP_USER));
     if(message==WM_INITDIALOG) {
@@ -356,17 +511,29 @@ INT_PTR CALLBACK managerDialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         InitializeUiLanguageSelector(window);RegisterUiLanguageWindow(window);
         SendDlgItemMessageW(window,nameId,EM_SETLIMITTEXT,maxNameLength,0);
         refreshManagerLanguage(window,*data);updateSelection(window,*data);SetTimer(window,1,1000,nullptr);
+        SetTimer(window,UiGamepadTimer,UiGamepadInterval,nullptr);
         CenterUiDialog(window,gameWindow);
-        if(!nativeNames.assign)setStatus(window,UiText::NamesUnavailable);
+        if(data->stale)setStatus(window,data->status);
+        else if(!InterlockedCompareExchange(&enabled,0,0))setStatus(window,UiText::FeatureDisabledNotice);
+        else if(!nativeNames.assign)setStatus(window,UiText::NamesUnavailable);
         else if(!InterlockedCompareExchange(&preferenceEnabled,0,0))setStatus(window,UiText::PreferenceDisabled);
         SetFocus(GetDlgItem(window,listId));return FALSE;
     }
-    if(message==WM_DESTROY){UnregisterUiLanguageWindow(window);KillTimer(window,1);managerWindow=nullptr;return TRUE;}
+    if(message==WM_DESTROY){UnregisterUiLanguageWindow(window);KillTimer(window,1);KillTimer(window,UiGamepadTimer);managerWindow=nullptr;return TRUE;}
     if(message==WM_CLOSE){EndDialog(window,IDCANCEL);return TRUE;}
     if(!data)return FALSE;
+    if(message==WM_ACTIVATE && LOWORD(wp)==WA_INACTIVE)data->gamepad.reset();
     if(message==dispatchMessage && wp==2){SetWindowTextW(window,managerTitle().c_str());return TRUE;}
     if(message==UiLanguageChangedMessage()){refreshManagerLanguage(window,*data);return TRUE;}
-    if(message==WM_TIMER && wp==1){if(verifyContext(window,*data))updatePartnerActionState(window,*data);return TRUE;}
+    if(message==WM_TIMER && wp==1) {
+        if(verifyContext(window,*data)) {
+            updateSelection(window,*data,false);
+            if(!InterlockedCompareExchange(&enabled,0,0))setStatus(window,UiText::FeatureDisabledNotice);
+            else if(data->status==UiText::FeatureDisabledNotice)setStatus(window,UiText::StatusDefault);
+        }
+        return TRUE;
+    }
+    if(message==WM_TIMER && wp==UiGamepadTimer){PollDialogGamepad(window,data->gamepad,listId,0);return TRUE;}
     if(message!=WM_COMMAND)return FALSE;
     const auto id=LOWORD(wp);
     if(IsUiLanguageCommand(wp)) {
@@ -375,63 +542,451 @@ INT_PTR CALLBACK managerDialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         return TRUE;
     }
     if(id==IDCANCEL){EndDialog(window,IDCANCEL);return TRUE;}
+    if(id==featureSettingsId) {
+        showWindowsFeatureSettings(window);
+        updateSelection(window,*data,false);
+        setStatus(window,InterlockedCompareExchange(&enabled,0,0)?UiText::StatusDefault:UiText::FeatureDisabledNotice);
+        return TRUE;
+    }
     if(id==listId && HIWORD(wp)==LBN_SELCHANGE){updateSelection(window,*data);return TRUE;}
     // Enter 只在“保存名字”按钮或名字框上保存；列表中的 Enter 不会意外改名。
     if(id!=preferenceId && id!=automaticId && id!=saveNameId && id!=resetNameId && id!=summonId && id!=recallId)return FALSE;
     if(id==saveNameId && HIWORD(wp)==0 &&
         (GetFocus()==GetDlgItem(window,listId) || GetFocus()==GetDlgItem(window,UiLanguageComboId)))return TRUE;
-    if(!verifyContext(window,*data))return TRUE;
-    if(id==summonId || id==recallId) {
-        if(data->selected<0)return TRUE;
-        if(!(id==summonId?IsPartnerSummonReady():IsPartnerRecallReady())){setStatus(window,UiText::SummonUnavailable);return TRUE;}
-        if(IsPartnerSummonBusy()){setStatus(window,UiText::SummonBusy);return TRUE;}
-        EndDialog(window,id);return TRUE;
+    wchar_t buffer[maxNameLength+1]{};
+    if(id==saveNameId)GetDlgItemTextW(window,nameId,buffer,static_cast<int>(std::size(buffer)));
+    if(const auto result=applyManagerAction(*data,id,buffer)){EndDialog(window,result);return TRUE;}
+    if(data->stale)updateSelection(window,*data);
+    else if(data->status==UiText::PreferredSaved || data->status==UiText::AutomaticSaved)fillList(window,*data);
+    else if(data->status==UiText::NameSaved || data->status==UiText::NameReset){fillList(window,*data);updateSelection(window,*data);}
+    else if(id==saveNameId && data->status==UiText::InvalidName) {
+        SetFocus(GetDlgItem(window,nameId));SendDlgItemMessageW(window,nameId,EM_SETSEL,0,-1);
     }
-    if(id==preferenceId || id==automaticId) {
-        if(!InterlockedCompareExchange(&preferenceEnabled,0,0)){setStatus(window,UiText::PreferenceNeedsCommit);return TRUE;}
-        if(id==preferenceId && data->selected<0)return TRUE;
-        const DWORD key=id==automaticId?0:data->partners[static_cast<std::size_t>(data->selected)].key;
-        if(!savePreference || !savePreference(key)){setStatus(window,UiText::ConfigSaveFailed);return TRUE;}
-        data->preferred=key;fillList(window,*data);
-        setStatus(window,key?UiText::PreferredSaved:UiText::AutomaticSaved);return TRUE;
-    }
-    if(data->selected<0 || !nativeNames.assign)return TRUE;
-    const auto& partner=data->partners[static_cast<std::size_t>(data->selected)];
-    wchar_t buffer[maxNameLength+1]{};GetDlgItemTextW(window,nameId,buffer,static_cast<int>(std::size(buffer)));
-    std::wstring value=buffer;
-    if(id==saveNameId && !normalizeName(value)) {
-        setStatus(window,UiText::InvalidName);
-        SetFocus(GetDlgItem(window,nameId));SendDlgItemMessageW(window,nameId,EM_SETSEL,0,-1);return TRUE;
-    }
-    if(id==resetNameId)value.clear();
-    if(!saveName(data->context.playable,partner,value)){setStatus(window,UiText::ConfigSaveFailed);return TRUE;}
-    applyNames();fillList(window,*data);updateSelection(window,*data);
-    setStatus(window,id==resetNameId?UiText::NameReset:UiText::NameSaved);return TRUE;
+    setStatus(window,data->status);return TRUE;
 }
 bool dispatchManagerPartnerAction(const ManagerDialog& data,bool spawn) {
     return !data.stale && InterlockedCompareExchange(&enabled,0,0) && data.selected>=0 &&
         static_cast<std::size_t>(data.selected)<data.partners.size() && (spawn?IsPartnerSummonReady():IsPartnerRecallReady()) && !IsPartnerSummonBusy() &&
         RequestPartnerSummon(data.context,data.partners[static_cast<std::size_t>(data.selected)],spawn);
 }
+
+enum class ShortcutDevice {None,Keyboard,Gamepad};
+void focusCurrentItem() {
+    // Explicit section changes take precedence over the focus result collected during this frame.
+    ImGui::NavMoveRequestCancel();
+    ImGui::GetCurrentContext()->NavInitResult.ID=0;
+    ImGui::SetFocusID(ImGui::GetItemID(),ImGui::GetCurrentWindow());
+    ImGui::SetNavCursorVisible(true);
+}
+
+struct ShortcutEditor {
+    ShortcutDevice device=ShortcutDevice::None;
+    ShortcutCapture capture;
+    UiGamepad gamepad;
+    bool recording=false,connected=true,saveFailed=false;
+    ULONGLONG bindBackAt=0;
+
+    void resetCapture() {
+        capture.reset();
+        bindBackAt=0;
+    }
+
+    void start(HWND window) {
+        resetCapture();gamepad.reset();recording=true;connected=true;saveFailed=false;
+        UiImGuiCaptureInput(window,true,device==ShortcutDevice::Keyboard?&capture:nullptr);
+    }
+    void stop(HWND window) {
+        recording=false;
+        UiImGuiCaptureInput(window,false);
+    }
+
+    bool sampleGamepad(ShortcutSample current,ULONGLONG now) {
+        if(!capture.waiting()) {
+            if(!capture.started() && current.binding==XINPUT_GAMEPAD_B)bindBackAt=now+600;
+            if(current.held && current.binding!=XINPUT_GAMEPAD_B)bindBackAt=0;
+            if(!current.held && bindBackAt && now<bindBackAt)return false;
+        }
+        capture.sample(current);
+        return true;
+    }
+};
+
+UiText shortcutTitle(ShortcutDevice device) {
+    return device==ShortcutDevice::Keyboard?UiText::KeyboardShortcutTitle:UiText::ShortcutTitle;
+}
+
+void drawShortcutEditor(HWND window,ShortcutEditor& editor,float scale) {
+    if(editor.device==ShortcutDevice::None)return;
+    const bool keyboard=editor.device==ShortcutDevice::Keyboard;
+    const auto title=UiCaption(shortcutTitle(editor.device))+"###shortcut-editor";
+    if(!ImGui::BeginPopupModal(title.c_str(),nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+        if(editor.recording)editor.stop(window);
+        editor.device=ShortcutDevice::None;
+        return;
+    }
+    const bool wasRecording=editor.recording;
+    bool close=false;
+    if(editor.recording) {
+        if(GetForegroundWindow()==window) {
+            if(keyboard)editor.capture.sample(ReadPartnerHotkeySample());
+            else {
+                ShortcutSample current{};
+                bool controllerChanged=false;
+                editor.connected=editor.gamepad.shortcutSample(current,controllerChanged);
+                if(controllerChanged)editor.resetCapture();
+                if(editor.connected)close=!editor.sampleGamepad(current,GetTickCount64());
+            }
+        } else {
+            editor.resetCapture();
+            editor.gamepad.reset();
+        }
+        if(editor.capture.ready())editor.stop(window);
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+352*scale);
+    if(editor.recording) {
+        const auto hint=!editor.connected?UiText::ShortcutDisconnected:editor.capture.waiting()?UiText::ShortcutWaitRelease:UiText::ShortcutHelp;
+        ImGui::TextUnformatted(UiCaption(hint).c_str());
+        if(!keyboard)ImGui::TextUnformatted(UiCaption(UiText::ShortcutPadCancel).c_str());
+    } else if(editor.capture.binding()) {
+        const auto label=keyboard?PartnerHotkeyLabel(DecodePartnerHotkey(editor.capture.binding())):GamepadShortcutText(editor.capture.binding());
+        ImGui::TextUnformatted(UiUtf8(label).c_str());
+        ImGui::TextUnformatted(UiCaption(UiText::ShortcutDetected).c_str());
+    } else if(editor.capture.ready())ImGui::TextUnformatted(UiCaption(UiText::ShortcutInvalid).c_str());
+    else {
+        const auto shortcut=managerShortcut.load();
+        const auto binding=keyboard?UiUtf8(PartnerHotkeyLabel()):
+            shortcut?UiUtf8(GamepadShortcutText(shortcut)):UiCaption(UiText::ShortcutOff);
+        ImGui::TextUnformatted(binding.c_str());
+    }
+    ImGui::PopTextWrapPos();
+
+    if(!editor.recording) {
+        if(editor.capture.ready()) {
+            if(UiImGuiButton(UiText::Confirm,{106*scale,36*scale},editor.capture.binding()!=0,true)) {
+                close=keyboard?SavePartnerHotkey(settingsPath.c_str(),DecodePartnerHotkey(editor.capture.binding())):
+                    saveGamepadShortcut(editor.capture.binding());
+                editor.saveFailed=!close;
+            }
+            if(wasRecording && editor.capture.binding())focusCurrentItem();
+            ImGui::SameLine();
+        }
+        if(UiImGuiButton(editor.capture.ready()?UiText::ShortcutRetry:UiText::ShortcutRecord,{114*scale,36*scale}))
+            editor.start(window);
+        else if(wasRecording && !editor.capture.binding())focusCurrentItem();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+    }
+    close|=UiImGuiButton(UiText::Cancel,{94*scale,36*scale});
+    if(!keyboard && !editor.recording) {
+        ImGui::SameLine();
+        if(UiImGuiButton(UiText::ShortcutDisable,{94*scale,36*scale})) {
+            close=saveGamepadShortcut(0);editor.saveFailed=!close;
+        }
+    }
+    const bool escape=ImGui::IsKeyPressed(ImGuiKey_Escape,false);
+    const bool back=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false);
+    close|=wasRecording?(keyboard?back:escape):(escape||back);
+    if(editor.saveFailed)ImGui::TextWrapped("%s",UiCaption(UiText::ConfigSaveFailed).c_str());
+    if(close) {
+        if(editor.recording)editor.stop(window);
+        ImGui::CloseCurrentPopup();
+        editor.device=ShortcutDevice::None;
+    }
+    ImGui::EndPopup();
+}
+
+void drawFeatureSettings(std::array<bool,static_cast<unsigned>(PluginFeature::Count)>& values,
+    unsigned& viewedFeature,bool& saveFailed,float scale) {
+    const auto title=UiCaption(UiText::FeatureSettings)+"###feature-settings";
+    ImGui::SetNextWindowSize({512*scale,0});
+    if(!ImGui::BeginPopupModal(title.c_str(),nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
+    ImGui::TextWrapped("%s",UiCaption(UiText::FeatureHelp).c_str());
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{10*scale,5*scale});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{10*scale,5*scale});
+    for(unsigned index=0;index<values.size();++index) {
+        const bool friendly=index==static_cast<unsigned>(PluginFeature::Friendly);
+        if(friendly)ImGui::SeparatorText(UiCaption(UiText::FeatureConditions).c_str());
+        if(index==static_cast<unsigned>(PluginFeature::MarriageCommit))ImGui::SeparatorText(UiCaption(UiText::FeatureRelationships).c_str());
+        auto& checked=values[index];
+        const auto caption=UiCaption(featureText[index].label)+"###feature"+std::to_string(index);
+        if(ImGui::Checkbox(caption.c_str(),&checked)) {
+            viewedFeature=index;
+            saveFailed=!saveFeature(static_cast<PluginFeature>(index),checked);
+            if(saveFailed)checked=!checked;
+        }
+        // ImGui resolves hover to the focused item during keyboard/gamepad navigation.
+        if(ImGui::IsItemHovered())viewedFeature=index;
+        if(index==0)ImGui::SetItemDefaultFocus();
+        if(friendly) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text,ImVec4{0.96f,0.74f,0.45f,1.0f});
+            ImGui::TextWrapped("%s",UiCaption(UiText::FeatureFriendlyWarning).c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{12*scale,8*scale});
+    if(ImGui::BeginChild("##feature-description",{0,99*scale},ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoNav|ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::TextDisabled("%s",UiCaption(UiText::FeatureDescription).c_str());
+        ImGui::TextWrapped("%s",UiCaption(featureText[viewedFeature].description).c_str());
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if(saveFailed)ImGui::TextWrapped("%s",UiCaption(UiText::ConfigSaveFailed).c_str());
+    ImGui::Separator();
+    if(UiImGuiButton(UiText::Close,{120*scale,36*scale}) || ImGui::IsKeyPressed(ImGuiKey_Escape,false) ||
+       ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s",UiCaption(UiText::PadToggleSetting).c_str());
+    ImGui::EndPopup();
+}
+
+INT_PTR showManagerImGui(HWND owner,ManagerDialog& data,decltype(&ShowImGuiDialog) show=ShowImGuiDialog) {
+    auto title=managerTitle();
+    auto language=GetUiLanguage();
+    std::vector<std::string> rows;
+    std::string originalName;
+    std::array<char,maxNameLength*3+1> nameDraft{};
+    ShortcutEditor shortcutEditor;
+    std::array<bool,static_cast<unsigned>(PluginFeature::Count)> featureValues{};
+    unsigned viewedFeature=0;
+    bool first=true,editing=false,popupOpen=false,featureSaveFailed=false;
+    ImGuiWindow* rowsWindow=nullptr;
+    bool closeFocused=false;
+    ULONGLONG nextCheck=0;
+    const auto refreshRows=[&] {
+        rows.clear();
+        for(unsigned index=0;index<data.partners.size();++index) {
+            const auto& partner=data.partners[index];
+            auto text=PartnerDisplayName(data.context.playable,partner,index)+L"  ["+std::to_wstring(partner.key)+L"]";
+            if(partner.key==data.preferred)text+=UiString(UiText::PreferredMark);
+            rows.push_back(UiUtf8(text));
+        }
+    };
+    const auto refreshName=[&](bool updateDraft) {
+        if(data.selected<0)return;
+        const auto index=static_cast<unsigned>(data.selected);
+        const auto& partner=data.partners[index];
+        const auto native=ReadPartnerOriginalName(partner,index);
+        originalName=UiUtf8(std::wstring(UiString(UiText::OriginalNamePrefix))+native);
+        if(updateDraft) {
+            const auto custom=customName(data.context.playable,partner);
+            const auto value=UiUtf8(custom.empty()?native:custom);
+            strncpy_s(nameDraft.data(),nameDraft.size(),value.c_str(),_TRUNCATE);
+        }
+    };
+    refreshRows();refreshName(true);
+    if(!data.stale && !nativeNames.assign)data.status=UiText::NamesUnavailable;
+    else if(!data.stale && !InterlockedCompareExchange(&preferenceEnabled,0,0))data.status=UiText::PreferenceDisabled;
+
+    const auto result=show(owner,title.c_str(),838,638,[&](HWND window,float scale) {
+        managerWindow=window;
+        if(const auto current=managerTitle();current!=title){title=current;SetWindowTextW(window,title.c_str());}
+        if(language!=GetUiLanguage()){language=GetUiLanguage();refreshRows();refreshName(false);}
+        const auto now=GetTickCount64();
+        if(now>=nextCheck){verifyContext(data);nextCheck=now+1000;}
+        const auto& nav=*ImGui::GetCurrentContext();
+        const bool inList=rowsWindow && nav.NavWindow==rowsWindow;
+        const bool gamepadBack=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false);
+        const bool inNameEditor=editing && nav.ActiveId!=0 && nav.ActiveId==nav.InputTextState.ID;
+        // End gamepad editing without letting InputText restore the original text.
+        if(inNameEditor && gamepadBack)ImGui::ClearActiveID();
+        const bool back=UiImGuiBack(popupOpen,editing);
+        const bool returnToList=back && gamepadBack && !inList && data.selected>=0;
+        if(back && !returnToList)return static_cast<int>(IDCANCEL);
+
+        UiImGuiHeader(UiText::ManagerTitle,UiText::ManagerHelp,scale);
+        const float panelHeight=(std::max)(150*scale,ImGui::GetContentRegionAvail().y-54*scale);
+        bool focusAction=false,focusSettings=false,focusList=first || returnToList;
+        if(inList && !popupOpen && !rows.empty()) {
+            constexpr ImGuiInputFlags repeat=ImGuiInputFlags_Repeat|ImGuiInputFlags_RepeatRateNavMove;
+            const bool up=ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp,repeat);
+            const bool down=ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown,repeat);
+            focusAction=ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight,false);
+            focusSettings=ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft,false);
+            if(up || down || focusAction || focusSettings) {
+                ImGui::NavMoveRequestCancel();
+                if(focusAction)ImGui::SetKeyOwner(ImGuiKey_GamepadDpadRight,ImGuiKeyOwner_Any,ImGuiInputFlags_LockUntilRelease);
+                if(focusSettings)ImGui::SetKeyOwner(ImGuiKey_GamepadDpadLeft,ImGuiKeyOwner_Any,ImGuiInputFlags_LockUntilRelease);
+                const int next=std::clamp(data.selected+static_cast<int>(down)-static_cast<int>(up),
+                    0,static_cast<int>(rows.size())-1);
+                if(next!=data.selected) {
+                    data.selected=next;
+                    refreshName(true);
+                    focusList=true;
+                } else if((up || down) && !nav.NavId)focusList=true;
+            }
+        }
+        bool listFocused=false,leftSettingsFocused=false,actionFocused=false;
+        ShortcutDevice openShortcut=ShortcutDevice::None;
+        UiText confirmHint=UiText::PadApply;
+        const auto panels=ImGuiChildFlags_Borders|ImGuiChildFlags_NavFlattened;
+        if(ImGui::BeginChild("##partners",{257*scale,panelHeight},panels)) {
+            ImGui::Text("%s  ·  %zu",UiCaption(UiText::PartnerList).c_str(),data.partners.size());
+            ImGui::Separator();
+            const float listHeight=(std::max)(60*scale,ImGui::GetContentRegionAvail().y-212*scale);
+            if(ImGui::BeginChild("##rows",{0,listHeight},ImGuiChildFlags_NavFlattened)) {
+                rowsWindow=ImGui::GetCurrentWindow();
+                if(rows.empty())ImGui::TextWrapped("%s",UiCaption(UiText::EmptyPartners).c_str());
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(rows.size()));
+                if(focusList && data.selected>=0)clipper.IncludeItemByIndex(data.selected);
+                while(clipper.Step())for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
+                    ImGui::PushID(row);
+                    const bool clicked=UiImGuiPartnerRow(rows[static_cast<std::size_t>(row)],row==data.selected,scale);
+                    if(focusList && row==data.selected) {
+                        focusCurrentItem();
+                        if(first || returnToList)ImGui::SetScrollHereY(0.5f);
+                        else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);
+                    }
+                    const bool focused=ImGui::IsItemFocused();
+                    listFocused|=focused;
+                    if((clicked || (focused && !focusList)) && row!=data.selected) {
+                        data.selected=row;
+                        refreshName(true);
+                    }
+                    focusAction|=clicked && (ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) || ImGui::IsKeyPressed(ImGuiKey_Enter,false));
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::Separator();
+            if(!UiImGuiLanguage(window,scale))data.status=UiText::LanguageSaveFailed;
+            if(focusSettings)focusCurrentItem();
+            leftSettingsFocused|=ImGui::IsItemFocused();
+            if(leftSettingsFocused)confirmHint=UiText::LanguageLabel;
+            const auto mapping=[&](ShortcutDevice device,const std::string& binding) {
+                const auto label=UiCaption(shortcutTitle(device))+"\n"+binding+"###edit-shortcut";
+                ImGui::PushID(static_cast<int>(device));
+                if(ImGui::Button(label.c_str(),{ImGui::GetContentRegionAvail().x,50*scale}))openShortcut=device;
+                if(ImGui::IsItemFocused()){leftSettingsFocused=true;confirmHint=shortcutTitle(device);}
+                ImGui::PopID();
+            };
+            mapping(ShortcutDevice::Keyboard,UiUtf8(PartnerHotkeyLabel()));
+            const auto shortcut=managerShortcut.load();
+            mapping(ShortcutDevice::Gamepad,shortcut?UiUtf8(GamepadShortcutText(shortcut)):UiCaption(UiText::ShortcutOff));
+        }
+        ImGui::EndChild();
+        const bool movingToActions=focusAction;
+        ImGui::SameLine();
+        WORD action=0;
+        bool nowEditing=false,openFeatures=false;
+        if(ImGui::BeginChild("##actions",{0,panelHeight},panels)) {
+            const bool selected=data.selected>=0;
+            const bool available=!data.stale && InterlockedCompareExchange(&enabled,0,0);
+            const bool preference=available && InterlockedCompareExchange(&preferenceEnabled,0,0);
+            const bool ready=available && selected && !IsPartnerSummonBusy();
+            const bool canSummon=ready && IsPartnerSummonReady(),canRecall=ready && IsPartnerRecallReady();
+            const bool canEdit=available && selected && nativeNames.assign;
+            const bool hasActions=canSummon || canRecall || preference || canEdit;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(UiCaption(UiText::PartnerActions).c_str());
+            ImGui::SameLine(ImGui::GetWindowWidth()-172*scale);
+            openFeatures=UiImGuiButton(UiText::FeatureSettings,{148*scale,32*scale});
+            if(focusAction && !hasActions){focusCurrentItem();focusAction=false;}
+            if(ImGui::IsItemFocused()){actionFocused=true;confirmHint=UiText::FeatureSettings;}
+            const auto preferred=data.preferred?std::wstring(UiString(UiText::PreferredIdPrefix))+std::to_wstring(data.preferred):
+                std::wstring(UiString(UiText::PreferredAutomatic));
+            ImGui::TextDisabled("%s",UiUtf8(preferred).c_str());
+            ImGui::Separator();
+            if(selected)ImGui::TextWrapped("%s",originalName.c_str());
+            const float buttonWidth=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)/2;
+            const auto button=[&](UiText label,WORD id,bool usable,bool primary=false) {
+                if(UiImGuiButton(label,{buttonWidth,37*scale},usable,primary))action=id;
+                if(focusAction && usable){focusCurrentItem();focusAction=false;}
+                if(ImGui::IsItemFocused() && usable){actionFocused=true;confirmHint=label;}
+            };
+            button(UiText::SummonSelected,summonId,canSummon,true);
+            ImGui::SameLine();button(UiText::RecallSelected,recallId,canRecall);
+            button(UiText::SetPreferred,preferenceId,preference && selected);
+            ImGui::SameLine();button(UiText::Automatic,automaticId,preference);
+            ImGui::Dummy({0,4*scale});
+            ImGui::Separator();
+            ImGui::Text("%s  %s",UiCaption(UiText::NameLabel).c_str(),UiCaption(UiText::NameKeyboardHint).c_str());
+            ImGui::BeginDisabled(!canEdit);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const bool gamepadConfirm=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown,false);
+            if(ImGui::InputTextWithHint("##partner-name",UiCaption(UiText::NameKeyboardHint).c_str(),nameDraft.data(),nameDraft.size(),
+                ImGuiInputTextFlags_EnterReturnsTrue) && canEdit && !gamepadConfirm)action=saveNameId;
+            nowEditing=ImGui::IsItemActive();
+            if(canEdit && !editing && !nowEditing && ImGui::IsItemFocused() && gamepadConfirm)
+                ImGui::SetKeyboardFocusHere(-1);
+            if(canEdit && (ImGui::IsItemFocused() || nowEditing)){actionFocused=true;confirmHint=UiText::PadEditName;}
+            ImGui::EndDisabled();
+            button(UiText::SaveName,saveNameId,canEdit);
+            ImGui::SameLine();button(UiText::ResetName,resetNameId,canEdit);
+            ImGui::Separator();
+            if(!InterlockedCompareExchange(&enabled,0,0))ImGui::TextWrapped("%s",UiCaption(UiText::FeatureDisabledNotice).c_str());
+            else if(data.status!=UiText::StatusDefault)ImGui::TextWrapped("%s",UiCaption(data.status).c_str());
+            else if(selected && IsPartnerSummonBusy())ImGui::TextWrapped("%s",UiCaption(UiText::SummonBusy).c_str());
+        }
+        ImGui::EndChild();
+        first=false;
+        const bool listHasFocus=listFocused && !movingToActions && !focusSettings;
+        const bool canReturn=!listHasFocus && data.selected>=0;
+        if(listHasFocus)confirmHint=UiText::PadManage;
+        else if(closeFocused && !actionFocused && !leftSettingsFocused)confirmHint=UiText::Close;
+        UiImGuiFooter(scale,nowEditing?UiText::PadEndEdit:confirmHint,
+            nowEditing?UiText::PadEndEdit:canReturn?UiText::PadBackToList:UiText::Close,
+            listHasFocus?UiText::PadListMove:UiText::PadMove);
+        ImGui::SameLine(ImGui::GetWindowWidth()-122*scale);
+        if(UiImGuiButton(UiText::Close,{98*scale,31*scale}))return static_cast<int>(IDCANCEL);
+        if(focusAction)focusCurrentItem();
+        closeFocused=ImGui::IsItemFocused();
+        if(openShortcut!=ShortcutDevice::None) {
+            shortcutEditor=ShortcutEditor{};
+            shortcutEditor.device=openShortcut;
+            if(openShortcut==ShortcutDevice::Keyboard)shortcutEditor.start(window);
+            ImGui::OpenPopup((UiCaption(shortcutTitle(openShortcut))+"###shortcut-editor").c_str());
+        }
+        if(openFeatures) {
+            for(unsigned index=0;index<featureValues.size();++index)
+                featureValues[index]=ReadPluginFeature(settingsPath.c_str(),static_cast<PluginFeature>(index));
+            viewedFeature=0;
+            featureSaveFailed=false;
+            ImGui::OpenPopup((UiCaption(UiText::FeatureSettings)+"###feature-settings").c_str());
+        }
+        drawShortcutEditor(window,shortcutEditor,scale);
+        drawFeatureSettings(featureValues,viewedFeature,featureSaveFailed,scale);
+        popupOpen=ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
+        editing=nowEditing;
+        if(!action)return 0;
+        const auto closed=applyManagerAction(data,action,action==saveNameId?UiWide(nameDraft.data()):std::wstring{});
+        if(closed)return static_cast<int>(closed);
+        const bool changedName=data.status==UiText::NameSaved || data.status==UiText::NameReset;
+        if(changedName || data.status==UiText::PreferredSaved || data.status==UiText::AutomaticSaved)refreshRows();
+        if(changedName)refreshName(true);
+        return 0;
+    });
+    managerWindow=nullptr;
+    return result;
+}
+
 void openManager() {
     if(managerWindow){SetForegroundWindow(managerWindow);return;}
-    if(!uiReady || !InterlockedCompareExchange(&enabled,0,0))return;
+    if(!uiReady)return;
+    static thread_local bool opening=false;
+    if(opening)return;
+    struct OpenScope {bool& value;explicit OpenScope(bool& flag):value(flag){value=true;}~OpenScope(){value=false;}} scope(opening);
     ManagerDialog data;
-    if(!ReadPartnerUiContext(data.context)) {
-        if(logger)logger("PARTNER MANAGER BLOCKED: controlled character/main-player relationship context unavailable.");
-        MessageBoxW(gameWindow,UiString(UiText::NotLoaded),managerTitle().c_str(),MB_OK|MB_ICONINFORMATION);return;
-    }
-    if(!ReadBeautyPartners(data.context.component,data.context.playable,data.partners)) {
-        if(logger){char line[160];sprintf_s(line,"PARTNER MANAGER BLOCKED: playable=%u relationship records could not be verified.",static_cast<unsigned>(data.context.playable));logger(line);}
-        MessageBoxW(gameWindow,UiString(UiText::NotLoaded),managerTitle().c_str(),MB_OK|MB_ICONINFORMATION);return;
+    if(!ReadPartnerUiContext(data.context) || !ReadBeautyPartners(data.context.component,data.context.playable,data.partners)) {
+        data.partners.clear();
+        data.stale=true;
+        data.status=UiText::NotLoaded;
+        if(logger)logger("PARTNER MANAGER: relationship context unavailable; showing settings without partner actions.");
     }
     data.preferred=GetPrivateProfileIntW(L"Relationships",L"PreferredPartnerKey",0,settingsPath.c_str());
     if(!data.partners.empty())data.selected=0;
     for(unsigned i=0;i<data.partners.size();++i)if(data.partners[i].key==data.preferred)data.selected=static_cast<int>(i);
     if(logger){char line[128];sprintf_s(line,"PARTNER MANAGER OPEN: playable=%u partners=%zu",static_cast<unsigned>(data.context.playable),data.partners.size());logger(line);}
-    const auto layout=dialogLayout();
-    const auto result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),
-        gameWindow,managerDialog,reinterpret_cast<LPARAM>(&data));
+    auto result=showManagerImGui(gameWindow,data);
+    if(result==-1) {
+        if(logger)logger("PARTNER MANAGER: ImGui initialization failed; using the Windows dialog.");
+        const auto layout=dialogLayout();
+        result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(layout.data()),
+            gameWindow,managerDialog,reinterpret_cast<LPARAM>(&data));
+    }
     if(logger)logger(result==-1?"PARTNER MANAGER FAILED: dialog creation failed.":"PARTNER MANAGER CLOSED.");
     if((result==summonId || result==recallId) && !dispatchManagerPartnerAction(data,result==summonId))
         MessageBoxW(gameWindow,UiString(result==summonId?UiText::SummonFailed:UiText::RecallFailed),managerTitle().c_str(),MB_OK|MB_ICONINFORMATION);
@@ -440,14 +995,14 @@ bool ownedWindow(HWND window) {
     DWORD pid=0;
     return window && IsWindow(window) && GetWindowThreadProcessId(window,&pid) && pid==GetCurrentProcessId();
 }
-void requestOpen(HWND window,const char* source) {
-    if(logger){char line[192];sprintf_s(line,"PARTNER MANAGER HOTKEY: source=%s key=%s hwnd=%p",source,hotkeyLogLabel().c_str(),static_cast<void*>(window));logger(line);}
+void requestOpen(HWND window,const char* source,bool gamepad=false) {
+    if(logger){char line[192];sprintf_s(line,"PARTNER MANAGER HOTKEY: source=%s key=%s hwnd=%p",source,hotkeyLogLabel(gamepad).c_str(),static_cast<void*>(window));logger(line);}
     if(!PostMessageW(window,dispatchMessage,1,0) && logger)logger("PARTNER MANAGER FAILED: could not post hotkey window message.");
 }
 LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     // 短按也由窗口消息捕获；工作线程轮询同时兼容游戏的原始输入路径。
     if((message==WM_KEYDOWN || message==WM_SYSKEYDOWN) && PartnerHotkeyMatches(GetPartnerHotkey(),static_cast<UINT>(wp)) && !(lp&(1ll<<30)) &&
-        InterlockedCompareExchange(&enabled,0,0) && GetForegroundWindow()==window && gameWindow==window) {
+        GetForegroundWindow()==window && gameWindow==window) {
         requestOpen(window,"window");return 0;
     }
     if(message==dispatchMessage) {
@@ -476,9 +1031,10 @@ BOOL CALLBACK findWindow(HWND window,LPARAM result) {
 }
 }
 
-void ConfigurePartnerManager(const wchar_t* iniPath,SavePreferredPartner save,PluginLog log) {
-    settingsPath=iniPath;savePreference=save;logger=log;ConfigureUiLanguage(iniPath);loadNames();
+void ConfigurePartnerManager(const wchar_t* iniPath,SavePreferredPartner save,PluginLog log,void(*settingsChanged)()) {
+    settingsPath=iniPath;savePreference=save;logger=log;notifySettingsChanged=settingsChanged;ConfigureUiLanguage(iniPath);loadNames();
     ReloadPartnerHotkey(iniPath,&hotkeyConfigValid);
+    reloadGamepadShortcut();
     dispatchMessage=RegisterWindowMessageW(L"CrimsonDesert.CohabitationGateExperiment.PartnerManager.v1");
 }
 void InstallPartnerManager(HMODULE module,const MarriageCommitTarget& target) {
@@ -497,6 +1053,7 @@ void InstallPartnerManager(HMODULE module,const MarriageCommitTarget& target) {
     }
 }
 void ReloadPartnerManagerHotkey() {
+    reloadGamepadShortcut();
     bool valid=true;const bool changed=ReloadPartnerHotkey(settingsPath.c_str(),&valid);
     if(logger && (changed || valid!=hotkeyConfigValid)) {
         const auto line=valid?std::string("PARTNER MANAGER HOTKEY CONFIG: ManagerHotkey=")+hotkeyLogLabel():
@@ -523,6 +1080,7 @@ void PollPartnerManager() {
         HWND expected=cached;
         if(gameWindow.compare_exchange_strong(expected,nullptr)) {
             keyWasDown=false;
+            managerGamepad.reset();
             if(logger)logger("PARTNER MANAGER WINDOW LOST: cached game window is no longer active; rediscovering.");
         }
     }
@@ -542,8 +1100,10 @@ void PollPartnerManager() {
     }
     const auto hotkey=GetPartnerHotkey();const bool down=PartnerHotkeyDown(hotkey);
     if(hotkey!=polledHotkey){polledHotkey=hotkey;keyWasDown=down;}
-    if(down && !keyWasDown && GetForegroundWindow()==gameWindow && InterlockedCompareExchange(&enabled,0,0))
-        requestOpen(gameWindow,"poll");
+    const bool canOpen=GetForegroundWindow()==gameWindow;
+    const bool controllerPressed=managerGamepad.pollManagerShortcut(canOpen?managerShortcut.load():0);
+    if(canOpen && ((down && !keyWasDown) || controllerPressed))
+        requestOpen(gameWindow,controllerPressed?"gamepad":"poll",controllerPressed);
     keyWasDown=down;
     const auto now=GetTickCount64();
     if(now-lastUpdate>=1000){lastUpdate=now;PostMessageW(gameWindow,dispatchMessage,0,0);}

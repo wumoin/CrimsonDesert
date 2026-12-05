@@ -159,6 +159,23 @@ void testHotkeys() {
     wchar_t stored[32]{};GetPrivateProfileStringW(L"UI",L"ManagerHotkey",L"",stored,32,settingsPath.c_str());assert(!wcscmp(stored,L"unknown"));
     assert(WritePrivateProfileStringW(L"UI",L"ManagerHotkey",nullptr,settingsPath.c_str()));ReloadPartnerManagerHotkey();
     assert(GetPartnerHotkey()==PartnerHotkey{});verifySharedSettings();
+    ShortcutCapture capture;
+    const auto sample=[&]{capture.sample(ReadPartnerHotkeySample(readHotkeyState));};
+    hotkeyStates[VK_RETURN]=static_cast<SHORT>(0x8000);sample();assert(capture.waiting());
+    hotkeyStates[VK_RETURN]=0;sample();assert(!capture.waiting() && !capture.ready());
+    hotkeyStates[VK_CONTROL]=static_cast<SHORT>(0x8000);sample();
+    hotkeyStates[VK_SHIFT]=static_cast<SHORT>(0x8000);sample();
+    hotkeyStates[VK_F9]=static_cast<SHORT>(0x8000);sample();
+    hotkeyStates[VK_F9]=0;sample();assert(!capture.ready());
+    hotkeyStates[VK_CONTROL]=hotkeyStates[VK_SHIFT]=0;sample();
+    assert(capture.ready() && DecodePartnerHotkey(capture.binding())==combo);
+    assert(SavePartnerHotkey(settingsPath.c_str(),DecodePartnerHotkey(capture.binding())) && GetPartnerHotkey()==combo);
+    GetPrivateProfileStringW(L"UI",L"ManagerHotkey",L"",stored,32,settingsPath.c_str());assert(!wcscmp(stored,L"Ctrl+Shift+F9"));
+    capture.reset();sample();
+    hotkeyStates[L'A']=hotkeyStates[L'B']=static_cast<SHORT>(0x8000);sample();
+    hotkeyStates[L'A']=hotkeyStates[L'B']=0;sample();
+    assert(capture.ready() && !capture.binding());
+    assert(WritePrivateProfileStringW(L"UI",L"ManagerHotkey",nullptr,settingsPath.c_str()));ReloadPartnerManagerHotkey();
     puts("PASS: configurable hotkey parsing, aliases/modifiers, key matching, live INI reload, invalid/missing F8 fallback and preserved settings.");
 }
 void testStorageAndRuntime() {
@@ -238,14 +255,26 @@ void CALLBACK driveSummonDialog(HWND window,UINT,UINT_PTR timer,DWORD) {
     summonReady=true;summonBusy=true;updatePartnerActionState(window,*data);assert(!IsWindowEnabled(GetDlgItem(window,summonId)) && !IsWindowEnabled(GetDlgItem(window,recallId)));
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(requestedAction,BN_CLICKED),0);assert(IsWindow(window) && summonRequests==requests);
     summonBusy=false;
-    SendDlgItemMessageW(window,listId,LB_SETCURSEL,1,0);SendMessageW(window,WM_COMMAND,MAKEWPARAM(listId,LBN_SELCHANGE),0);
+    SetFocus(GetDlgItem(window,listId));
+    ApplyDialogGamepadAction(window,UiGamepadAction::Down,listId,0);
     assert(data->selected==1 && IsWindowEnabled(GetDlgItem(window,summonId)) && IsWindowEnabled(GetDlgItem(window,recallId)));
     for(const auto language:{UiLanguage::English,UiLanguage::Chinese}) {
         changeManagerLanguage(window,language);
         wchar_t text[128]{};GetDlgItemTextW(window,summonId,text,128);assert(!wcscmp(text,UiString(UiText::SummonSelected)));
         GetDlgItemTextW(window,recallId,text,128);assert(!wcscmp(text,UiString(UiText::RecallSelected)));
     }
-    SendMessageW(window,WM_COMMAND,MAKEWPARAM(requestedAction,BN_CLICKED),0);
+    SetFocus(GetDlgItem(window,listId));
+    ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,listId,0);
+    assert(GetFocus()==GetDlgItem(window,preferenceId) && summonRequests==requests);
+    ApplyDialogGamepadAction(window,UiGamepadAction::Cancel,listId,0);
+    assert(GetFocus()==GetDlgItem(window,listId) && data->selected==1 && summonRequests==requests);
+    ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,listId,0);
+    ApplyDialogGamepadAction(window,UiGamepadAction::Right,listId,0);
+    assert(GetFocus()==GetDlgItem(window,automaticId));
+    ApplyDialogGamepadAction(window,UiGamepadAction::Down,listId,0);
+    assert(GetFocus()==GetDlgItem(window,summonId));
+    if(requestedAction==recallId)ApplyDialogGamepadAction(window,UiGamepadAction::Right,listId,0);
+    ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,listId,0);
     assert(summonRequests==requests); // 对话框回调只结束模态窗口，不能提前发请求。
 }
 INT_PTR CALLBACK summonDialog(HWND window,UINT message,WPARAM wp,LPARAM lp) {
@@ -263,7 +292,386 @@ void testManagerSummon() {
         data.stale=true;assert(!dispatchManagerPartnerAction(data,spawn));data.stale=false;data.selected=-1;assert(!dispatchManagerPartnerAction(data,spawn));
         assert(summonRequests==requests+1);
     }
-    puts("PASS: localized summon/recall buttons and layout, unavailable/busy/stale/empty guards, correct action only after modal closes, no preference/name writes.");
+    puts("PASS: gamepad list and button navigation, localized layout, unavailable/busy/stale/empty guards, correct action only after modal closes, no preference/name writes.");
+}
+XINPUT_STATE simulatedPad{};
+bool padConnected=true;
+DWORD WINAPI readSimulatedPad(DWORD index,XINPUT_STATE* state) {
+    if(index!=1 || !padConnected)return ERROR_DEVICE_NOT_CONNECTED;
+    *state=simulatedPad;
+    return ERROR_SUCCESS;
+}
+void testGamepadState() {
+    UiGamepad input(readSimulatedPad);
+    auto& pad=simulatedPad.Gamepad;
+    pad.wButtons=XINPUT_GAMEPAD_A;
+    assert(input.pollDialog(100)==UiGamepadAction::None);
+    assert(input.pollDialog(140)==UiGamepadAction::None);
+    pad.wButtons=0;
+    assert(input.pollDialog(180)==UiGamepadAction::None);
+    pad.wButtons=XINPUT_GAMEPAD_A;
+    assert(input.pollDialog(210)==UiGamepadAction::None);
+    assert(input.pollDialog(260)==UiGamepadAction::None);
+    pad.wButtons=0;
+    assert(input.pollDialog(270)==UiGamepadAction::Confirm);
+    pad.wButtons=XINPUT_GAMEPAD_DPAD_DOWN;
+    assert(input.pollDialog(300)==UiGamepadAction::Down);
+    assert(input.pollDialog(619)==UiGamepadAction::None);
+    assert(input.pollDialog(620)==UiGamepadAction::Down);
+    pad.wButtons=0;pad.sThumbLX=20000;
+    assert(input.pollDialog(660)==UiGamepadAction::Right);
+    pad.wButtons=XINPUT_GAMEPAD_B;
+    assert(input.pollDialog(700)==UiGamepadAction::None);
+    padConnected=false;
+    assert(input.pollDialog(740)==UiGamepadAction::None);
+    padConnected=true;
+    assert(input.pollDialog(780)==UiGamepadAction::None);
+    assert(input.pollDialog(820)==UiGamepadAction::None);
+    pad.sThumbLX=0;pad.wButtons=0;
+    assert(input.pollDialog(860)==UiGamepadAction::None);
+    pad.wButtons=XINPUT_GAMEPAD_B;
+    assert(input.pollDialog(900)==UiGamepadAction::None);
+    pad.wButtons=0;
+    assert(input.pollDialog(940)==UiGamepadAction::Cancel);
+    pad.wButtons=XINPUT_GAMEPAD_A;
+    assert(input.pollDialog(970)==UiGamepadAction::None);
+    pad.wButtons|=XINPUT_GAMEPAD_B;
+    assert(input.pollDialog(1000)==UiGamepadAction::None);
+    pad.wButtons=XINPUT_GAMEPAD_A;
+    assert(input.pollDialog(1030)==UiGamepadAction::None);
+    pad.wButtons=0;
+    assert(input.pollDialog(1060)==UiGamepadAction::Cancel);
+    UiGamepad shortcut(readSimulatedPad);
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_THUMB;
+    assert(!shortcut.pollManagerShortcut(DefaultGamepadShortcut));
+    pad.wButtons|=XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    assert(shortcut.pollManagerShortcut(DefaultGamepadShortcut) && !shortcut.pollManagerShortcut(DefaultGamepadShortcut));
+    shortcut.reset();
+    assert(!shortcut.pollManagerShortcut(DefaultGamepadShortcut) && !shortcut.pollManagerShortcut(DefaultGamepadShortcut));
+    pad.wButtons=0;
+    assert(!shortcut.pollManagerShortcut(DefaultGamepadShortcut));
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_THUMB|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    assert(shortcut.pollManagerShortcut(DefaultGamepadShortcut));
+    GamepadShortcut custom=0;
+    assert(ParseGamepadShortcut(L"  ls + rb ",custom) && custom==DefaultGamepadShortcut);
+    assert(GamepadShortcutText(custom)==L"LS+RB");
+    assert(ParseGamepadShortcut(L"LT + DPadUp",custom) && GamepadShortcutText(custom)==L"LT+DPadUp");
+    assert(!ParseGamepadShortcut(L"LS+LS",custom) && !ParseGamepadShortcut(L"RB+",custom));
+    assert(!ParseGamepadShortcut(L"DPadUp+DPadDown",custom) && !ParseGamepadShortcut(L"Unknown",custom));
+    pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;pad.bLeftTrigger=255;
+    assert(!shortcut.pollManagerShortcut(custom,100)); // A rebinding while held must not open the manager.
+    pad.bLeftTrigger=0;
+    assert(!shortcut.pollManagerShortcut(custom,150));
+    pad.bLeftTrigger=255;
+    assert(!shortcut.pollManagerShortcut(custom,200));
+    pad.bLeftTrigger=159;
+    assert(!shortcut.pollManagerShortcut(custom,349));
+    assert(shortcut.pollManagerShortcut(custom,350) && !shortcut.pollManagerShortcut(custom,400));
+    GamepadShortcut triggers=0;
+    assert(ParseGamepadShortcut(L"LT+RT",triggers));
+    pad={};
+    assert(!shortcut.pollManagerShortcut(triggers,450));
+    pad.bLeftTrigger=pad.bRightTrigger=31;
+    assert(!shortcut.pollManagerShortcut(triggers,500) && !shortcut.pollManagerShortcut(triggers,750));
+    pad.bLeftTrigger=pad.bRightTrigger=200;
+    pad.wButtons=XINPUT_GAMEPAD_Y;
+    assert(!shortcut.pollManagerShortcut(triggers,800));
+    pad.wButtons=0;
+    assert(!shortcut.pollManagerShortcut(triggers,850) && !shortcut.pollManagerShortcut(triggers,1050));
+    pad.bLeftTrigger=119;
+    assert(!shortcut.pollManagerShortcut(triggers,1100));
+    pad.bLeftTrigger=200;
+    assert(!shortcut.pollManagerShortcut(triggers,1150));
+    assert(shortcut.pollManagerShortcut(triggers,1300));
+    assert(ParseGamepadShortcut(L"0",custom) && !custom && !shortcut.pollManagerShortcut(custom));
+    UiGamepad captureDevice(readSimulatedPad);
+    ShortcutCapture capture;
+    const auto sample=[&]{
+        ShortcutSample value{};
+        bool controllerChanged=false;
+        assert(captureDevice.shortcutSample(value,controllerChanged));
+        if(controllerChanged)capture.reset();
+        capture.sample(value);
+    };
+    pad={};pad.wButtons=XINPUT_GAMEPAD_A;sample();assert(capture.waiting());
+    pad.wButtons=0;sample();assert(!capture.ready());
+    pad.wButtons=XINPUT_GAMEPAD_RIGHT_THUMB;sample();
+    pad.wButtons|=XINPUT_GAMEPAD_X;sample();
+    pad.wButtons=XINPUT_GAMEPAD_X;sample();assert(!capture.ready());
+    pad.wButtons=0;sample();assert(capture.ready());
+    custom=capture.binding();assert(saveGamepadShortcut(custom));
+    assert(managerShortcut==custom && GamepadShortcutText(custom)==L"RS+X");
+    wchar_t stored[32]{};
+    GetPrivateProfileStringW(L"UI",L"ManagerGamepadShortcut",L"",stored,32,settingsPath.c_str());
+    assert(!wcscmp(stored,L"RS+X"));
+    assert(WritePrivateProfileStringW(L"UI",L"ManagerGamepadShortcut",L"bad",settingsPath.c_str()));
+    ReloadPartnerManagerHotkey();assert(managerShortcut==DefaultGamepadShortcut && !shortcutConfigValid);
+    assert(WritePrivateProfileStringW(L"UI",L"ManagerGamepadShortcut",nullptr,settingsPath.c_str()));
+    ReloadPartnerManagerHotkey();assert(managerShortcut==DefaultGamepadShortcut && shortcutConfigValid);
+    WORD pressed=0;
+    bool held=false;
+    UiGamepad navigation(readSimulatedPad);
+    const auto readNavigation=[&](bool active=true){return navigation.navigationButtons(pressed,held,active);};
+    pad.wButtons=XINPUT_GAMEPAD_A;
+    assert(!readNavigation() && held);
+    assert(readNavigation() && !pressed && held);
+    pad.wButtons=0;assert(readNavigation() && !held);
+    pad.wButtons=XINPUT_GAMEPAD_A;assert(readNavigation() && pressed==XINPUT_GAMEPAD_A && held);
+    navigation.reset();pad.sThumbLX=25000;
+    assert(!readNavigation() && held);
+    assert(readNavigation() && !pressed && held);
+    pad.sThumbLX=0;pad.wButtons=0;assert(readNavigation() && !held);
+    pad.sThumbLX=25000;assert(readNavigation() && pressed==XINPUT_GAMEPAD_DPAD_RIGHT);
+    pad.sThumbLY=27000;assert(readNavigation() && pressed==XINPUT_GAMEPAD_DPAD_RIGHT);
+    pad.sThumbLX=18000;assert(readNavigation() && pressed==XINPUT_GAMEPAD_DPAD_UP);
+    pad.sThumbLX=pad.sThumbLY=0;
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    assert(readNavigation() && !pressed);
+    pad.wButtons=XINPUT_GAMEPAD_DPAD_RIGHT;
+    assert(readNavigation() && pressed==XINPUT_GAMEPAD_DPAD_RIGHT);
+    pad.wButtons|=XINPUT_GAMEPAD_DPAD_DOWN;
+    assert(readNavigation() && pressed==XINPUT_GAMEPAD_DPAD_RIGHT);
+    pad.wButtons|=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_B;
+    assert(readNavigation() && pressed==XINPUT_GAMEPAD_B && held);
+    pad.wButtons&=static_cast<WORD>(~XINPUT_GAMEPAD_B);
+    assert(readNavigation() && !pressed && held);
+    assert(!readNavigation(false) && !pressed && held);
+    assert(readNavigation() && !pressed && held);
+    pad.wButtons=0;
+    assert(readNavigation() && !pressed && !held);
+    puts("PASS: gamepad hotplug, held buttons on open, one-shot confirm/cancel, direction repeat, analog navigation and manager shortcut.");
+}
+
+void testGamepadRecordingCancel() {
+    ShortcutEditor editor;
+    const ShortcutSample b{XINPUT_GAMEPAD_B,1};
+    const ShortcutSample bx{XINPUT_GAMEPAD_B|XINPUT_GAMEPAD_X,2};
+    editor.start(nullptr);
+    assert(editor.sampleGamepad(b,10) && editor.capture.waiting());
+    assert(editor.sampleGamepad({},50) && !editor.capture.waiting());
+    assert(editor.sampleGamepad(b,100));
+    assert(!editor.sampleGamepad({},180) && !editor.capture.ready());
+    editor.start(nullptr);
+    assert(editor.sampleGamepad({},200) && editor.sampleGamepad(b,220));
+    assert(editor.sampleGamepad(b,850) && editor.sampleGamepad({},880));
+    assert(editor.capture.ready() && editor.capture.binding()==XINPUT_GAMEPAD_B);
+    editor.start(nullptr);
+    assert(editor.sampleGamepad({},900) && editor.sampleGamepad(b,930));
+    assert(editor.sampleGamepad(bx,960) && editor.sampleGamepad(b,990) && editor.sampleGamepad({},1020));
+    assert(editor.capture.ready() && editor.capture.binding()==bx.binding);
+    puts("PASS: tap B cancels recording, hold B binds it, and B remains available in combinations.");
+}
+unsigned featureNotifications=0;
+struct ImGuiNavigationTest {
+    ImGuiContext* context=ImGui::CreateContext();
+    ImGuiIO& io=ImGui::GetIO();
+    ImGuiNavigationTest() {
+        io.DisplaySize={838,638};
+        io.IniFilename=nullptr;
+        io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NavEnableGamepad;
+        io.ConfigNavCursorVisibleAlways=true;
+        io.ConfigNavEscapeClearFocusItem=false;
+        io.BackendFlags|=ImGuiBackendFlags_HasGamepad;
+        unsigned char* pixels=nullptr;
+        int width=0,height=0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+        assert(pixels && width>0 && height>0);
+    }
+    ~ImGuiNavigationTest(){ImGui::DestroyContext(context);}
+    template<class Draw> int frame(const Draw& draw) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0,0});
+        ImGui::SetNextWindowSize(io.DisplaySize);
+        ImGui::Begin("##test-host",nullptr,ImGuiWindowFlags_NoDecoration);
+        const int result=draw();
+        ImGui::End();
+        ImGui::Render();
+        return result;
+    }
+    template<class Draw> int press(ImGuiKey key,const Draw& draw) {
+        io.AddKeyEvent(key,true);
+        const int result=frame(draw);
+        io.AddKeyEvent(key,false);
+        const int released=frame(draw);
+        const int settled=frame(draw);
+        return result?result:released?released:settled;
+    }
+    bool focused(const char* label) const {
+        return context->NavWindow && context->NavId==ImHashStr(label,0,context->NavWindow->ID);
+    }
+    bool focused(UiText button) const {
+        return focused(("###button"+std::to_string(static_cast<unsigned>(button))).c_str());
+    }
+    bool focusedRow(int row) const {
+        return context->NavWindow && std::strstr(context->NavWindow->Name,"##rows") &&
+            context->NavId==ImHashStr("##partner",0,ImHashData(&row,sizeof(row),context->NavWindow->ID));
+    }
+    bool focusedShortcut(ShortcutDevice device) const {
+        const int id=static_cast<int>(device);
+        return context->NavWindow &&
+            context->NavId==ImHashStr("###edit-shortcut",0,ImHashData(&id,sizeof(id),context->NavWindow->ID));
+    }
+};
+
+void testImGuiShortcutControls() {
+    const auto shortcut=managerShortcut.load();
+    for(const bool disable:{false,true}) {
+        ImGuiNavigationTest ui;
+        ShortcutEditor editor;
+        editor.device=ShortcutDevice::Gamepad;
+        bool open=true;
+        const auto draw=[&] {
+            if(open)ImGui::OpenPopup((UiCaption(UiText::ShortcutTitle)+"###shortcut-editor").c_str());
+            open=false;
+            drawShortcutEditor(nullptr,editor,1.0f);
+            return 0;
+        };
+        ui.frame(draw);ui.frame(draw);ui.frame(draw);
+        assert(ui.focused(UiText::ShortcutRecord) && !editor.recording);
+        if(disable) {
+            ui.press(ImGuiKey_GamepadDpadRight,draw);
+            assert(ui.focused(UiText::Cancel));
+            ui.press(ImGuiKey_GamepadDpadRight,draw);
+            assert(ui.focused(UiText::ShortcutDisable));
+            ui.press(ImGuiKey_GamepadFaceDown,draw);
+            assert(!managerShortcut.load());
+        } else {
+            ui.press(ImGuiKey_GamepadFaceRight,draw);
+            assert(managerShortcut.load()==shortcut);
+        }
+        assert(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup));
+    }
+    assert(saveGamepadShortcut(shortcut));
+    puts("PASS: the shortcut modal can be cancelled or disabled with the gamepad before recording.");
+}
+
+void testFeatureDescriptionFocus() {
+    ImGuiNavigationTest ui;
+    std::array<bool,static_cast<unsigned>(PluginFeature::Count)> values{};
+    const auto defaults=values;
+    unsigned viewed=0;
+    bool failed=false,open=true;
+    const auto draw=[&] {
+        if(open)ImGui::OpenPopup((UiCaption(UiText::FeatureSettings)+"###feature-settings").c_str());
+        open=false;
+        drawFeatureSettings(values,viewed,failed,1.0f);
+        return 0;
+    };
+    ui.frame(draw);ui.frame(draw);ui.frame(draw);
+    assert(viewed==0);
+    for(unsigned index=1;index<values.size();++index) {
+        ui.press(ImGuiKey_GamepadDpadDown,draw);
+        assert(viewed==index && values==defaults && !failed);
+    }
+    puts("PASS: moving the gamepad focus updates the feature description without changing the switch.");
+}
+INT_PTR exerciseManagerNavigation(HWND,const wchar_t*,int,int,const UiImGuiFrame& render) {
+    ImGuiNavigationTest ui;
+    const auto draw=[&]{return render(nullptr,1.0f);};
+    ui.frame(draw);ui.frame(draw);ui.frame(draw);
+    constexpr auto confirm=ImGuiKey_GamepadFaceDown,back=ImGuiKey_GamepadFaceRight;
+    constexpr auto up=ImGuiKey_GamepadDpadUp,down=ImGuiKey_GamepadDpadDown;
+    assert(ui.focusedRow(1));
+    ui.io.AddKeyEvent(down,true);
+    for(int frame=0;frame<75;++frame)assert(!ui.frame(draw) && ui.focusedRow(1));
+    ui.io.AddKeyEvent(down,false);ui.frame(draw);
+    assert(!ui.press(confirm,draw) && ui.focused(UiText::SummonSelected));
+    ui.io.AddKeyEvent(back,true);
+    assert(!ui.frame(draw) && ui.focusedRow(1));
+    ui.io.AddKeyEvent(back,false);
+    assert(!ui.frame(draw) && ui.focusedRow(1));
+    assert(!ui.press(down,draw) && ui.focusedRow(1));
+    assert(!ui.press(confirm,draw) && ui.focused(UiText::SummonSelected));
+    assert(!ui.press(back,draw) && ui.focusedRow(1));
+    assert(!ui.press(up,draw) && ui.focusedRow(0));
+    assert(!ui.press(ImGuiKey_GamepadDpadRight,draw) && ui.focused(UiText::SummonSelected));
+    assert(!ui.press(back,draw) && ui.focusedRow(0));
+    assert(!ui.press(ImGuiKey_GamepadDpadLeft,draw) && ui.focused("##language"));
+    assert(!ui.press(confirm,draw) && ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup));
+    assert(!ui.press(back,draw) && ui.focused("##language"));
+    assert(!ui.press(down,draw) && ui.focusedShortcut(ShortcutDevice::Keyboard));
+    assert(!ui.press(down,draw) && ui.focusedShortcut(ShortcutDevice::Gamepad));
+    assert(!ui.press(confirm,draw) && ui.focused(UiText::ShortcutRecord));
+    assert(!ui.press(back,draw) && ui.focusedShortcut(ShortcutDevice::Gamepad));
+    assert(!ui.press(back,draw) && ui.focusedRow(0));
+    assert(ui.press(back,draw)==IDCANCEL);
+    return IDCANCEL;
+}
+void testImGuiManagerNavigation() {
+    ManagerDialog data{testContext,testPartners,1,0,false};
+    const auto requests=summonRequests;
+    const auto preference=savedPreference;
+    assert(showManagerImGui(nullptr,data,exerciseManagerNavigation)==IDCANCEL);
+    assert(data.selected==0 && summonRequests==requests && savedPreference==preference);
+    puts("PASS: ImGui confirms the actual row focus on B and never crosses the list boundary with held Down.");
+}
+
+INT_PTR exerciseManagerName(HWND,const wchar_t*,int,int,const UiImGuiFrame& render) {
+    ImGuiNavigationTest ui;
+    const auto draw=[&]{return render(nullptr,1.0f);};
+    ui.frame(draw);ui.frame(draw);ui.frame(draw);
+    constexpr auto confirm=ImGuiKey_GamepadFaceDown,back=ImGuiKey_GamepadFaceRight;
+    constexpr auto down=ImGuiKey_GamepadDpadDown,up=ImGuiKey_GamepadDpadUp;
+    const auto key=testPartners[0];
+    const auto original=customName(testContext.playable,key);
+    assert(!ui.press(confirm,draw) && ui.focused(UiText::SummonSelected));
+    assert(!ui.press(down,draw) && ui.focused(UiText::SetPreferred));
+    assert(!ui.press(down,draw) && ui.focused("##partner-name"));
+    for(const auto exit:{back,confirm}) {
+        assert(!ui.press(confirm,draw) && ui.context->ActiveId!=0);
+        const auto before=customName(testContext.playable,key);
+        const auto* draft=exit==back?"Draft after B":"Draft after A";
+        ui.io.AddKeyEvent(ImGuiMod_Ctrl,true);
+        assert(!ui.press(ImGuiKey_A,draw));
+        ui.io.AddKeyEvent(ImGuiMod_Ctrl,false);
+        ui.io.AddInputCharactersUTF8(draft);
+        ui.frame(draw);
+        assert(!ui.press(exit,draw) && ui.context->ActiveId==0);
+        assert(customName(testContext.playable,key)==before);
+        assert(ui.focused("##partner-name"));
+        assert(!ui.press(down,draw) && ui.focused(UiText::SaveName));
+        assert(!ui.press(confirm,draw) && customName(testContext.playable,key)==UiWide(draft));
+        assert(!ui.press(up,draw) && ui.focused("##partner-name"));
+    }
+    assert(saveName(testContext.playable,key,original));
+    applyNames();
+    assert(!ui.press(back,draw) && ui.focusedRow(0));
+    return IDCANCEL;
+}
+
+void testImGuiManagerName() {
+    ManagerDialog data{testContext,testPartners,0,0,false};
+    assert(showManagerImGui(nullptr,data,exerciseManagerName)==IDCANCEL);
+    puts("PASS: A and B leave name editing with the draft intact and Save name commits it.");
+}
+void testFeatureSettings() {
+    testFeatureDescriptionFocus();
+    notifySettingsChanged=[] {++featureNotifications;};
+    const auto untouchedPreference=GetPrivateProfileIntW(L"Relationships",L"PreferredPartnerKey",42,settingsPath.c_str());
+    for(unsigned index=0;index<std::size(featureText);++index) {
+        const auto feature=static_cast<PluginFeature>(index);
+        for(const auto language:{UiLanguage::Chinese,UiLanguage::English}) {
+            assert(*UiString(featureText[index].description,language));
+            assert(wcscmp(UiString(featureText[index].label,language),UiString(featureText[index].description,language))!=0);
+        }
+        const bool old=ReadPluginFeature(settingsPath.c_str(),feature);
+        const auto notifications=featureNotifications;
+        assert(saveFeature(feature,!old));
+        assert(ReadPluginFeature(settingsPath.c_str(),feature)!=old && featureNotifications==notifications+1);
+        assert(saveFeature(feature,old));
+        assert(ReadPluginFeature(settingsPath.c_str(),feature)==old && featureNotifications==notifications+2);
+    }
+    const auto attrs=GetFileAttributesW(settingsPath.c_str());
+    assert(SetFileAttributesW(settingsPath.c_str(),attrs|FILE_ATTRIBUTE_READONLY));
+    const auto notifications=featureNotifications;
+    const auto current=ReadPluginFeature(settingsPath.c_str(),PluginFeature::Enabled);
+    assert(!saveFeature(PluginFeature::Enabled,!current));
+    assert(ReadPluginFeature(settingsPath.c_str(),PluginFeature::Enabled)==current && featureNotifications==notifications);
+    assert(SetFileAttributesW(settingsPath.c_str(),attrs));
+    assert(GetPrivateProfileIntW(L"Relationships",L"PreferredPartnerKey",42,settingsPath.c_str())==untouchedPreference);
+    notifySettingsChanged=nullptr;
+    verifySharedSettings();
+    puts("PASS: every feature toggle writes its existing INI key, requests reload, and leaves other settings intact; rejected writes do not reload.");
 }
 std::wstring controlText(HWND window,int id) {
     wchar_t buffer[512]{};
@@ -285,6 +693,9 @@ void CALLBACK driveLanguageDialog(HWND window,UINT,UINT_PTR timer,DWORD) {
     SendDlgItemMessageW(window,nameId,EM_SETSEL,2,6);
     const auto top=SendDlgItemMessageW(window,listId,LB_GETTOPINDEX,0,0);
     const auto calls=assignments;const auto preference=savedPreference;
+    SetFocus(GetDlgItem(window,nameId));
+    ApplyDialogGamepadAction(window,UiGamepadAction::Confirm,listId,0);
+    assert(controlText(window,nameId)==draft && assignments==calls);
     for(const auto language:{UiLanguage::English,UiLanguage::Chinese}) {
         changeManagerLanguage(window,language);
         assert(GetUiLanguage()==language && data->selected==20);
@@ -381,7 +792,7 @@ LRESULT CALLBACK previewHost(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_DESTROY){PostQuitMessage(0);return 0;}
     if(message==WM_PAINT) {
         PAINTSTRUCT paint{};const auto dc=BeginPaint(window,&paint);RECT bounds{};GetClientRect(window,&bounds);
-        const auto label=L"独立测试窗口：按 "+PartnerHotkeyLabel()+L" 打开伴侣管理。\n测试使用模拟对象和临时配置，不连接游戏。";
+        const auto label=L"独立测试窗口：按 "+PartnerHotkeyLabel()+L" 或 "+GamepadShortcutText(managerShortcut.load())+L" 打开伴侣管理。\n测试使用模拟对象和临时配置，不连接游戏。";
         DrawTextW(dc,label.c_str(),-1,&bounds,DT_CENTER|DT_VCENTER|DT_WORDBREAK);
         EndPaint(window,&paint);return 0;
     }
@@ -419,6 +830,16 @@ int wmain(int argc,wchar_t** argv) {
     if(argc>1 && !wcscmp(argv[1],L"--preview")) {
 #endif
         previewWithHotkey();
-    } else {testEncoding();testNativeNameFormats();testUiLanguageSettings();testHotkeys();testStorageAndRuntime();testDialogFlow();testManagerLanguageFlow();testManagerSummon();testWindowRecreation();}
+    } else if(argc>1 && !wcscmp(argv[1],L"--dialog")) {
+        ManagerDialog data{testContext,testPartners,0,0,false};
+        assert(WritePluginFeature(settingsPath.c_str(),PluginFeature::Enabled,true));
+        notifySettingsChanged=[] {SetPartnerManagerEnabled(ReadPluginFeature(settingsPath.c_str(),PluginFeature::Enabled),true);};
+        assert(showManagerImGui(nullptr,data)!=-1);
+    } else {
+        testEncoding();testNativeNameFormats();testUiLanguageSettings();testHotkeys();testStorageAndRuntime();
+        testDialogFlow();testManagerLanguageFlow();testManagerSummon();testGamepadState();testGamepadRecordingCancel();
+        testFeatureSettings();testImGuiShortcutControls();testImGuiManagerNavigation();testImGuiManagerName();
+        testWindowRecreation();
+    }
     verifySharedSettings();DeleteFileW(settingsPath.c_str());puts("All partner manager tests passed.");return 0;
 }

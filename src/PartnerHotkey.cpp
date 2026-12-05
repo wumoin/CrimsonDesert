@@ -2,14 +2,17 @@
 #include "PartnerHotkey.h"
 #include <atomic>
 #include <cwctype>
+#include <mutex>
 
 namespace {
 std::atomic<unsigned> configured{VK_F8};
+std::mutex configurationLock;
 struct NamedKey {const wchar_t* name;unsigned key;};
 constexpr NamedKey namedKeys[]={
     {L"INSERT",VK_INSERT},{L"DELETE",VK_DELETE},{L"HOME",VK_HOME},{L"END",VK_END},
     {L"PAGEUP",VK_PRIOR},{L"PAGEDOWN",VK_NEXT},{L"PAUSE",VK_PAUSE},{L"SCROLLLOCK",VK_SCROLL},
     {L"NUMLOCK",VK_NUMLOCK},{L"SPACE",VK_SPACE},{L"TAB",VK_TAB},{L"BACKSPACE",VK_BACK},{L"ESCAPE",VK_ESCAPE},
+    {L"ENTER",VK_RETURN},{L"UP",VK_UP},{L"DOWN",VK_DOWN},{L"LEFT",VK_LEFT},{L"RIGHT",VK_RIGHT},
     {L"INS",VK_INSERT},{L"DEL",VK_DELETE},{L"PGUP",VK_PRIOR},{L"PGDN",VK_NEXT},{L"ESC",VK_ESCAPE}
 };
 std::wstring token(std::wstring value) {
@@ -33,6 +36,14 @@ unsigned heldModifiers(PartnerKeyState state) {
     return ((state(VK_CONTROL)&0x8000)?PartnerCtrl:0) | ((state(VK_MENU)&0x8000)?PartnerAlt:0) |
         ((state(VK_SHIFT)&0x8000)?PartnerShift:0);
 }
+bool alphanumericOrFunction(unsigned key) {
+    return (key>=VK_F1 && key<=VK_F24)||(key>=L'A' && key<=L'Z')||(key>=L'0' && key<=L'9');
+}
+bool supportedKey(unsigned key) {
+    if(alphanumericOrFunction(key))return true;
+    for(const auto& item:namedKeys)if(item.key==key)return true;
+    return false;
+}
 }
 bool ParsePartnerHotkey(const std::wstring& text,PartnerHotkey& result) {
     if(text.empty() || text.size()>127)return false;
@@ -48,7 +59,8 @@ bool ParsePartnerHotkey(const std::wstring& text,PartnerHotkey& result) {
     }
     if(!parsed.key)return false;result=parsed;return true;
 }
-PartnerHotkey GetPartnerHotkey() {const auto value=configured.load();return {value&255,value>>8};}
+PartnerHotkey DecodePartnerHotkey(unsigned binding){return {binding&255,binding>>8};}
+PartnerHotkey GetPartnerHotkey(){return DecodePartnerHotkey(configured.load());}
 std::wstring PartnerHotkeyLabel(PartnerHotkey hotkey) {
     std::wstring label;
     if(hotkey.modifiers&PartnerCtrl)label+=L"Ctrl+";
@@ -60,12 +72,31 @@ std::wstring PartnerHotkeyLabel(PartnerHotkey hotkey) {
     return label+L"F8";
 }
 bool ReloadPartnerHotkey(const wchar_t* iniPath,bool* valid) {
+    const std::lock_guard<std::mutex> lock(configurationLock);
     wchar_t value[128]{};
     const auto length=GetPrivateProfileStringW(L"UI",L"ManagerHotkey",L"F8",value,128,iniPath);
     PartnerHotkey hotkey;const bool accepted=length<127 && ParsePartnerHotkey(value,hotkey);
     if(valid)*valid=accepted;
     const auto packed=hotkey.key|(hotkey.modifiers<<8);
     return configured.exchange(packed)!=packed;
+}
+bool SavePartnerHotkey(const wchar_t* iniPath,PartnerHotkey hotkey) {
+    if(!supportedKey(hotkey.key) || (hotkey.modifiers&~(PartnerCtrl|PartnerAlt|PartnerShift)))return false;
+    const std::lock_guard<std::mutex> lock(configurationLock);
+    if(!WritePrivateProfileStringW(L"UI",L"ManagerHotkey",PartnerHotkeyLabel(hotkey).c_str(),iniPath))return false;
+    configured=hotkey.key|(hotkey.modifiers<<8);
+    return true;
+}
+ShortcutSample ReadPartnerHotkeySample(PartnerKeyState state) {
+    unsigned primary=0,keyCount=0;
+    const auto modifiers=heldModifiers(state);
+    for(unsigned key=VK_BACK;key<=VK_OEM_CLEAR;++key) {
+        if(key==VK_SHIFT || key==VK_CONTROL || key==VK_MENU || (key>=VK_LSHIFT && key<=VK_RMENU))continue;
+        if(!(state(static_cast<int>(key))&0x8000))continue;
+        ++keyCount;
+        if(supportedKey(key))primary=key;
+    }
+    return {keyCount==1 && primary?primary|(modifiers<<8):0,keyCount+CountShortcutButtons(modifiers)};
 }
 bool PartnerHotkeyMatches(PartnerHotkey hotkey,UINT key,PartnerKeyState state) {
     return state && key==hotkey.key && heldModifiers(state)==hotkey.modifiers;

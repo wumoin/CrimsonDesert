@@ -9,7 +9,16 @@ enum class UiText : unsigned {
     StatusDefault,NamesUnavailable,PreferenceDisabled,ContextChanged,PreferenceNeedsCommit,
     ConfigSaveFailed,PreferredSaved,AutomaticSaved,InvalidName,NameReset,NameSaved,NotLoaded,
     LanguageSaveFailed,LanguageErrorTitle,PartnerFallbackPrefix,
-    SummonSelected,SummonUnavailable,SummonBusy,SummonFailed,RecallSelected,RecallFailed,Count
+    SummonSelected,SummonUnavailable,SummonBusy,SummonFailed,RecallSelected,RecallFailed,
+    PadMove,PadApply,PadBeauty,PadBack,PartnerList,PartnerActions,NameKeyboardHint,
+    ShortcutTitle,KeyboardShortcutTitle,ShortcutHelp,ShortcutInvalid,ShortcutOff,
+    ShortcutWaitRelease,ShortcutDisconnected,ShortcutRetry,ShortcutDisable,ShortcutDetected,
+    FeatureSettings,FeatureHelp,FeatureEnabled,FeatureConditions,FeatureRelationships,
+    FeatureFriendly,FeatureMarriageable,FeatureLivingTogether,FeatureAffinity,FeatureTribe,
+    FeatureMarriageCommit,FeatureBeautyPicker,FeatureSpawnAll,FeatureDisabledNotice,PadBackToList,PadManage,PadEditName,PadEndEdit,
+    FeatureDescription,FeatureEnabledDetail,FeatureFriendlyDetail,FeatureMarriageableDetail,FeatureLivingTogetherDetail,
+    FeatureAffinityDetail,FeatureTribeDetail,FeatureMarriageCommitDetail,FeatureBeautyPickerDetail,FeatureSpawnAllDetail,
+    PadToggleSetting,ShortcutRecord,ShortcutPadCancel,PadListMove,FeatureFriendlyWarning,Count
 };
 constexpr WORD UiLanguageLabelId=500,UiLanguageComboId=501;
 void ConfigureUiLanguage(const wchar_t* iniPath);
