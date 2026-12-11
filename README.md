@@ -4,7 +4,7 @@
 
 [下载 v0.1.9](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.9) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
 
-当前版本为 **v0.1.9 实验预发布版**，适配游戏 **2.07.00**。伴侣管理和美容选择支持中文 / English、手柄导航和快捷键录制。默认按 **F8** 或手柄 **LS + RB** 打开伴侣管理。
+当前版本为 **v0.1.9 实验预发布版**，适配游戏 **2.07.00 和 2.07.01**。伴侣管理和美容选择支持中文 / English、手柄导航和快捷键录制。默认按 **F8** 或手柄 **LS + RB** 打开伴侣管理。
 
 从旧版本升级时，请退出游戏后替换 ASI，保留现有 INI。
 
@@ -97,7 +97,7 @@ Language=zh-CN
 
 - Windows x64，以及包含对应恋爱 / 婚姻系统的游戏内容。
 - 兼容的 x64 ASI Loader。本项目使用过 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) 的 x64 `winmm.dll`。
-- v0.1.9 通过游戏 **2.07.00**（EXE **1.0.0.3999**，Steam build **27279318**）的离线检查和游戏启动验证。v0.1.8 使用 1.0.0.3850，v0.1.7 使用 1.0.0.3840，v0.1.6 使用 1.0.0.3663，v0.1.4 使用 1.0.0.3527 / Steam build 26423880。
+- v0.1.9 在 **2.07.00**（EXE **1.0.0.3999**，Steam build **27279318**）和 **2.07.01**（EXE **1.0.0.4014**，Steam build **27311695**）上均完成离线检查和游戏启动验证。v0.1.8 使用 1.0.0.3850，v0.1.7 使用 1.0.0.3840，v0.1.6 使用 1.0.0.3663，v0.1.4 使用 1.0.0.3527 / Steam build 26423880。
 
 插件在启动时自动查找函数并检查结构。地址移动和部分虚表槽位变化可以自动处理；函数改名、逻辑或编译方式变化仍可能需要更新补丁。无法确认目标时停止对应功能，不强行写入未知位置。
 

@@ -59,7 +59,6 @@ class Image {
 public:
     std::uint8_t* base = nullptr;
     DWORD size = 0;
-    DWORD timestamp = 0;
     IMAGE_DATA_DIRECTORY exceptions{};
     std::vector<Span> spans;
 
@@ -80,7 +79,6 @@ public:
             nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
             !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) return false;
         size = nt.OptionalHeader.SizeOfImage;
-        timestamp = nt.FileHeader.TimeDateStamp;
         const auto sectionOffset = static_cast<std::size_t>(dos.e_lfanew) +
             sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
         const auto sectionBytes = nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
@@ -932,8 +930,6 @@ bool requestPayloadLayout(const Image& image, DWORD rva) {
 // RTTI. Check both numeric identity and the handler's native header parsing.
 bool registeredRequest(const Image& image, DWORD identifier, DWORD channel,
     NativeRequestHandler& handler, DWORD* vtable = nullptr) {
-    // Packet numbers may be reassigned by later builds.
-    if (image.timestamp != 0x6b196c20 || image.size != 0x13ba7000) return false;
     constexpr BYTE loadVtable[] = {0x48,0x8d,0x05};
     constexpr BYTE storeVtable[] = {0x48,0x89,0x05};
     constexpr BYTE nextArgument[] = {0x48,0x8d,0x0d};

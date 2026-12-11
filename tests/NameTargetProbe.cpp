@@ -90,8 +90,7 @@ int wmain(int argc,wchar_t** argv) {
         const char* restoreError=nullptr;
         const bool restoreOk=FindPartnerRestoreTarget(module,marriage,restoreError);
         printf("Partner restore: %s (%s), RVA=%lx\n",restoreOk?"PASS":"UNAVAILABLE",restoreError?restoreError:"verified",marriage.runtime.restoreRva);
-        if(nt->FileHeader.TimeDateStamp==0x6b196c20 && nt->OptionalHeader.SizeOfImage==0x13ba7000 &&
-            (!homeOk || !restoreOk))ok=false;
+        if(summon.sendWithRecallMode && !restoreOk)ok=false;
         if(summon.playableInfoByPointer) {
             auto* entry=reinterpret_cast<BYTE*>(summon.playableInfoByPointer);const auto original=*entry;*entry=0xcc;
             PartnerSummonTarget changed{};const char* changedError=nullptr;
