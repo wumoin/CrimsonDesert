@@ -2,9 +2,9 @@
 
 为《红色沙漠》提供可配置的恋爱与婚姻条件覆盖，支持继续与其他对象结婚、管理已有伴侣，以及全员召唤 / 收回与读档同行恢复。Windows x64 ASI 插件。
 
-[下载 v0.1.8](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.8) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
+[下载 v0.1.9](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.9) · [所有版本](https://github.com/wumoin/CrimsonDesert/releases) · [默认配置](config/CohabitationGateExperiment.ini) · [反馈问题](https://github.com/wumoin/CrimsonDesert/issues)
 
-当前版本为 **v0.1.8 实验预发布版**。伴侣管理和美容选择采用新版界面，支持中文 / English、手柄导航和快捷键录制。默认按 **F8** 或手柄 **LS + RB** 打开伴侣管理。
+当前版本为 **v0.1.9 实验预发布版**，适配游戏 **2.07.00**。伴侣管理和美容选择支持中文 / English、手柄导航和快捷键录制。默认按 **F8** 或手柄 **LS + RB** 打开伴侣管理。
 
 从旧版本升级时，请退出游戏后替换 ASI，保留现有 INI。
 
@@ -97,7 +97,7 @@ Language=zh-CN
 
 - Windows x64，以及包含对应恋爱 / 婚姻系统的游戏内容。
 - 兼容的 x64 ASI Loader。本项目使用过 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) 的 x64 `winmm.dll`。
-- v0.1.8 通过游戏 EXE **1.0.0.3850** 的离线检查，覆盖伴侣名字、召唤、收回、归家和读档同行恢复入口。v0.1.7 使用 1.0.0.3840，v0.1.6 使用 1.0.0.3663，v0.1.4 使用 1.0.0.3527 / Steam build 26423880。
+- v0.1.9 通过游戏 **2.07.00**（EXE **1.0.0.3999**，Steam build **27279318**）的离线检查和游戏启动验证。v0.1.8 使用 1.0.0.3850，v0.1.7 使用 1.0.0.3840，v0.1.6 使用 1.0.0.3663，v0.1.4 使用 1.0.0.3527 / Steam build 26423880。
 
 插件在启动时自动查找函数并检查结构。地址移动和部分虚表槽位变化可以自动处理；函数改名、逻辑或编译方式变化仍可能需要更新补丁。无法确认目标时停止对应功能，不强行写入未知位置。
 
@@ -105,11 +105,11 @@ Language=zh-CN
 
 ### 1. 下载发布文件
 
-从 [v0.1.8 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.8) 下载所需附件。首次安装可以下载 [完整安装包](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/Harem-Partner-Manager-0.1.8.zip)。
+在发布页下载所需附件。首次安装可用完整安装包。[v0.1.9 Release](https://github.com/wumoin/CrimsonDesert/releases/tag/v0.1.9) · [完整安装包](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.9/Harem-Partner-Manager-0.1.9.zip)
 
-- 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.asi)
-- 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/CohabitationGateExperiment.ini)
-- 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.8/winmm.dll)
+- 插件文件。[CohabitationGateExperiment.asi](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.9/CohabitationGateExperiment.asi)
+- 首次安装使用的默认配置。[CohabitationGateExperiment.ini](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.9/CohabitationGateExperiment.ini)
+- 首次安装使用的 x64 Ultimate ASI Loader v10.0.2。[winmm.dll](https://github.com/wumoin/CrimsonDesert/releases/download/v0.1.9/winmm.dll)
 - 完整安装包的 ZIP 注释包含 Dear ImGui、MinHook 和 Ultimate ASI Loader 的许可证全文。三个许可证也可以从 Release 附件单独下载，再分发时一并保留。
 
 
@@ -219,7 +219,7 @@ Language=zh-CN
 
 补丁处理以下环节，实际婚姻状态仍由游戏原版流程写入：
 
-1. **条件判断**：通过 MSVC RTTI 查找五类条件的虚函数表，解析实际评估槽，再替换进程内入口。保留上下文不可用和未知返回值。
+1. **条件判断**：通过 MSVC RTTI 查找五类条件的虚函数表。类型名缺失时，使用原生条件描述和分派函数定位。校验评估槽后替换进程内入口，保留上下文不可用和未知返回值。
 2. **婚姻提交与当前对象**：用 MinHook 挂钩原资格检查。仅在原检查失败、且开启对应选项时，构造排除当前角色已有婚姻的私有副本重新检查；不改原关系数组。跟踪真实写入路径，并且只选择已存在的真实已婚记录。
 3. **出场与离婚保护**：读取当前玩家的角色注册表，按对象键、所属角色和实例核对出场。在原游戏调用线程中修复运行时实例关联，调用原版动作并保留原生回执；离婚使用明确交互目标及独立记录快照。实例关联字段会改变，婚姻状态仍交给原版写入。
 4. **读档恢复同行**：临时逐一指定真实已婚对象，重用原版恢复函数读取各自保存的同行标志；不改写同行标志，不强制等待中的对象跟随。

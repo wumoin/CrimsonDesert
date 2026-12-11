@@ -148,7 +148,7 @@ DWORD WINAPI run(void*) {
     wcscpy_s(iniPath, logPath);
     dot = wcsrchr(iniPath, L'.');
     wcscpy_s(dot, MAX_PATH - (dot - iniPath), L".ini");
-    log("Plugin loaded. v0.1.8 partner manager and controller update.");
+    log("Plugin loaded. v0.1.9 game 2.07 compatibility update.");
 
     // 全部定位成功才安装；配置暂时关闭的条件也先定位，便于运行中切换。
     for (unsigned i = 0; i < conditionCount; ++i) {
@@ -171,7 +171,7 @@ DWORD WINAPI run(void*) {
         log(message);
         originals[i] = reinterpret_cast<Evaluate>(target.evaluator);
     }
-    log("PASS: all five unique RTTI/vtable/dispatch targets and evaluator compatibility checks.");
+    log("PASS: all five condition vtables, dispatchers and evaluators verified.");
     // 只在确认是真实游戏宿主后补齐配置，避免启动器/子进程也改写同一 INI。
     const auto config=EnsureConfigDefaults(self,iniPath);
     if(!config.success) {

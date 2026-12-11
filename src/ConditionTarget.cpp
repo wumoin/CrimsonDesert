@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -57,6 +59,7 @@ class Image {
 public:
     std::uint8_t* base = nullptr;
     DWORD size = 0;
+    DWORD timestamp = 0;
     IMAGE_DATA_DIRECTORY exceptions{};
     std::vector<Span> spans;
 
@@ -77,6 +80,7 @@ public:
             nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
             !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) return false;
         size = nt.OptionalHeader.SizeOfImage;
+        timestamp = nt.FileHeader.TimeDateStamp;
         const auto sectionOffset = static_cast<std::size_t>(dos.e_lfanew) +
             sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
         const auto sectionBytes = nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
@@ -136,7 +140,7 @@ public:
         return true;
     }
     // PE 的 x64 异常目录提供非叶函数的边界，避免把邻近函数的指令当成目标特征。
-    bool functionRange(DWORD rva, DWORD& begin, DWORD& length) const {
+    bool functionRange(DWORD rva, DWORD& begin, DWORD& length, DWORD maximum = 4096) const {
         const auto directory = exceptions;
         if (!directory.Size || directory.Size % sizeof(RUNTIME_FUNCTION) ||
             directory.VirtualAddress >= size || directory.Size > size - directory.VirtualAddress)
@@ -152,14 +156,14 @@ public:
                 if (fn.EndAddress <= fn.BeginAddress) return false;
                 begin = fn.BeginAddress;
                 length = fn.EndAddress - begin;
-                return length <= 4096 && contains(begin, length, true);
+                return length <= maximum && contains(begin, length, true);
             }
         }
         return false;
     }
-    bool functionSize(DWORD rva, DWORD& length) const {
+    bool functionSize(DWORD rva, DWORD& length, DWORD maximum = 4096) const {
         DWORD begin = 0;
-        return functionRange(rva, begin, length) && begin == rva;
+        return functionRange(rva, begin, length, maximum) && begin == rva;
     }
     bool functionRoot(DWORD rva,DWORD& root) const {
         RUNTIME_FUNCTION fn{};bool found=false;
@@ -363,6 +367,78 @@ bool evaluateVtable(const Image& image, DWORD vtable, ConditionTarget& result, C
     result.evaluator = image.base + result.evaluatorRva;
     return true;
 }
+
+// The 2.07 executable retains the condition's description method and common
+// dispatcher even when it omits the condition's MSVC type descriptor.
+bool findDescribedCondition(const Image& image, ConditionKind kind, ConditionTarget& target,
+    const char*& error) {
+    constexpr const wchar_t* descriptions[] = {
+        L"CheckFriendlyLevel(", L"IsMarriageable(", L"HasLivingTogether(",
+        L"CheckAffinityLevel(", L"CheckTribe("
+    };
+    static_assert(std::size(descriptions) == static_cast<unsigned>(ConditionKind::Count));
+    const auto name = descriptions[static_cast<unsigned>(kind)];
+    const auto nameLength = std::wcslen(name);
+    constexpr unsigned dispatcherEntry = 24;
+    constexpr unsigned descriptionEntry = 20;
+    constexpr unsigned evaluatorEntry = 21;
+
+    DWORD dispatcher = 0;
+    for (const auto& span : image.spans) {
+        if (!span.executable) continue;
+        for (DWORD at = span.begin; at + 32 <= span.end; ++at) {
+            unsigned slot = 0;
+            if (image.base[at] != 0x48 || image.base[at + 1] != 0x83 ||
+                !dispatchSlot(image, at, slot) || slot != evaluatorEntry) continue;
+            if (dispatcher) {
+                error = "condition description dispatcher is ambiguous";
+                return false;
+            }
+            dispatcher = at;
+        }
+    }
+    if (!dispatcher) return false;
+
+    unsigned matches = 0;
+    const auto dispatchPointer = reinterpret_cast<std::uintptr_t>(image.base + dispatcher);
+    for (const auto& span : image.spans) {
+        if (span.executable) continue;
+        for (auto at = (span.begin + 7ull) & ~7ull; at + 8 <= span.end; at += 8) {
+            std::uintptr_t entry = 0;
+            std::memcpy(&entry, image.base + at, sizeof(entry));
+            if (entry != dispatchPointer || at < span.begin + dispatcherEntry * 8) continue;
+            const DWORD vtable = static_cast<DWORD>(at) - dispatcherEntry * 8;
+            DWORD getter = 0;
+            if (!image.read(vtable + descriptionEntry * 8, entry) ||
+                !image.pointerRva(entry, getter) || !image.contains(getter, 8, true)) continue;
+            const auto code = image.base + getter;
+            constexpr BYTE leaRax[] = {0x48, 0x8d, 0x05};
+            if (std::memcmp(code, leaRax, sizeof(leaRax)) || code[7] != 0xc3) continue;
+            std::int32_t displacement = 0;
+            std::memcpy(&displacement, code + 3, sizeof(displacement));
+            const auto address = static_cast<std::int64_t>(getter) + 7 + displacement;
+            if (address < 0 || address >= image.size || address % alignof(wchar_t)) continue;
+            const auto textRva = static_cast<DWORD>(address);
+            const auto text = reinterpret_cast<const wchar_t*>(image.base + textRva);
+            constexpr std::size_t maxDescription = 200;
+            std::size_t length = 0;
+            while (length < maxDescription && image.contains(textRva, (length + 1) * sizeof(wchar_t)) &&
+                text[length]) ++length;
+            if (length == maxDescription || !image.contains(textRva, (length + 1) * sizeof(wchar_t)) ||
+                std::search(text, text + length, name, name + nameLength) == text + length) continue;
+            ConditionTarget candidate{};
+            if (!evaluateVtable(image, vtable, candidate, kind) || candidate.slotIndex != evaluatorEntry) continue;
+            if (++matches != 1) {
+                error = "condition description has multiple compatible vtables";
+                return false;
+            }
+            target = candidate;
+        }
+    }
+    if (matches != 1) return false;
+    error = nullptr;
+    return true;
+}
 }
 
 bool FindConditionTarget(HMODULE module, ConditionTarget& target, const char*& error, ConditionKind kind) {
@@ -388,7 +464,10 @@ bool FindConditionTarget(HMODULE module, ConditionTarget& target, const char*& e
             ++at;
         }
     }
-    if (types.empty()) { error = "target RTTI type not found in this host"; return false; }
+    if (types.empty()) {
+        error = "target RTTI type or compatible condition description not found in this host";
+        return findDescribedCondition(image, kind, target, error);
+    }
 
     std::vector<DWORD> locators;
     for (const auto& span : image.spans) {
@@ -556,11 +635,21 @@ void findPartnerSpawnControl(const Image& image,MarriageCommitTarget& target) {
             constexpr unsigned char keyAndActor3663[]={0x8b,0x58,0x04,0x8b,0x00};
             // 1.0.0.3840 从第五个参数读取收回模式并传给原版收回函数。
             constexpr BYTE recallModeArgument[]={0x0f,0xb6,0x45,0x50,0x88,0x44,0x24,0x28};
+            constexpr BYTE args3999[]={0x41,0x0f,0xb7,0xf9,0x48,0x8b,0xf2,0x4c,0x8b,0xe9,
+                0x45,0x33,0xff,0x44,0x89,0x7d,0xb8,0x4c,0x8b,0x61,0x08};
+            constexpr BYTE keyAndActor3999[]={0x8b,0x58,4,0x8b,0x00,0x89,0x45,0xb0};
+            constexpr BYTE recallMode3999[]={0x0f,0xb6,0x45,0x60,0x88,0x44,0x24,0x28};
             for(DWORD i=0;i+sizeof(keyAndActor)<=length;++i) {
                 const auto q=image.base+begin+i;
                 if(i+sizeof(args)<=length && (!std::memcmp(q,args,sizeof(args)) || !std::memcmp(q,args3663,sizeof(args3663))))arguments=true;
                 if(!std::memcmp(q,keyAndActor,sizeof(keyAndActor)) || !std::memcmp(q,keyAndActor3663,sizeof(keyAndActor3663)))record=true;
                 if(i+sizeof(recallModeArgument)<=length && !std::memcmp(q,recallModeArgument,sizeof(recallModeArgument)))recallMode=true;
+            }
+            if (length >= sizeof(args3999) && length >= sizeof(recallMode3999) &&
+                std::search(image.base + begin, image.base + begin + length, args3999, std::end(args3999)) != image.base + begin + length &&
+                std::search(image.base + begin, image.base + begin + length, keyAndActor3999, std::end(keyAndActor3999)) != image.base + begin + length &&
+                std::search(image.base + begin, image.base + begin + length, recallMode3999, std::end(recallMode3999)) != image.base + begin + length) {
+                arguments = record = recallMode = true;
             }
             if(!arguments || !record || !spawnOutputIsDword(image,begin,length))continue;
             if(matches && target.spawnRva==begin)continue;
@@ -826,6 +915,63 @@ bool primaryVtable(const Image& image,const char* name,DWORD& result) {
     }
     return matches==1;
 }
+bool requestPayloadLayout(const Image& image, DWORD rva) {
+    DWORD length = 0;
+    if (!image.functionSize(rva, length)) return false;
+    bool payload = false, sizeCheck = false;
+    for (DWORD i = 0; i + 4 <= (std::min)(length, DWORD{128}); ++i) {
+        const auto q = image.base + rva + i;
+        if ((q[0] == 0x49 || q[0] == 0x4d) && q[1] == 0x8b && (q[2] & 0xc7) == 0x40 && q[3] == 0x18)
+            payload = true;
+        if (q[0] == 0x48 && q[1] == 0x83 && (q[2] & 0xf8) == 0xe8 && q[3] == 5) sizeCheck = true;
+    }
+    return payload && sizeCheck;
+}
+
+// 2.07 registers the same native packet vtables with descriptors even without
+// RTTI. Check both numeric identity and the handler's native header parsing.
+bool registeredRequest(const Image& image, DWORD identifier, DWORD channel,
+    NativeRequestHandler& handler, DWORD* vtable = nullptr) {
+    // Packet numbers may be reassigned by later builds.
+    if (image.timestamp != 0x6b196c20 || image.size != 0x13ba7000) return false;
+    constexpr BYTE loadVtable[] = {0x48,0x8d,0x05};
+    constexpr BYTE storeVtable[] = {0x48,0x89,0x05};
+    constexpr BYTE nextArgument[] = {0x48,0x8d,0x0d};
+    unsigned matches = 0;
+    for (const auto& span : image.spans) {
+        if (!span.executable) continue;
+        DWORD at = span.begin;
+        while (at + 17 <= span.end) {
+            const auto q = static_cast<const BYTE*>(std::memchr(image.base + at, 0x48, span.end - at - 16));
+            if (!q) break;
+            at = static_cast<DWORD>(q - image.base) + 1;
+            if (std::memcmp(q, loadVtable, sizeof(loadVtable)) ||
+                std::memcmp(q + 7, storeVtable, sizeof(storeVtable)) ||
+                std::memcmp(q + 14, nextArgument, sizeof(nextArgument))) continue;
+            std::int32_t tableRel = 0, metadataRel = 0;
+            std::memcpy(&tableRel, q + 3, sizeof(tableRel));
+            std::memcpy(&metadataRel, q + 10, sizeof(metadataRel));
+            const auto table = static_cast<std::int64_t>(at) + 6 + tableRel;
+            const auto metadata = static_cast<std::int64_t>(at) + 13 + metadataRel;
+            if (table <= 0 || table >= image.size || table % 8 ||
+                metadata <= 0 || metadata + 28 > image.size || metadata % 8) continue;
+            DWORD registration[7]{};
+            if (!image.read(static_cast<DWORD>(metadata), registration) || registration[2] != channel ||
+                registration[3] != identifier || (registration[6] & 0xffff) != 5) continue;
+            std::uintptr_t entries[3]{};
+            DWORD first = 0, second = 0, method = 0;
+            if (!image.read(static_cast<DWORD>(table), entries) || !image.pointerRva(entries[0], first) ||
+                !image.pointerRva(entries[1], second) || !image.pointerRva(entries[2], method) ||
+                !image.contains(first, 1, true) || !image.contains(second, 1, true) ||
+                !requestPayloadLayout(image, method)) continue;
+            if (++matches != 1) return false;
+            handler = reinterpret_cast<NativeRequestHandler>(entries[2]);
+            if (vtable) *vtable = static_cast<DWORD>(table);
+        }
+    }
+    return matches == 1;
+}
+
 // 请求类型的主虚表由 RTTI 识别；这里只接受已验证的三参数请求处理方法布局。
 bool requestHandler(const Image& image, const char* name, NativeRequestHandler& handler,DWORD* vtable=nullptr) {
     const auto size = std::strlen(name) + 1;
@@ -845,18 +991,11 @@ bool requestHandler(const Image& image, const char* name, NativeRequestHandler& 
     }
     unsigned matches = 0;
     for (const auto& span : image.spans) for (std::uint64_t at = (span.begin + 7ull) & ~7ull; at + 32 <= span.end; at += 8) {
-        std::uintptr_t ptr = 0, method = 0; DWORD colRva = 0, rva = 0, length = 0;
+        std::uintptr_t ptr = 0, method = 0; DWORD colRva = 0, rva = 0;
         std::memcpy(&ptr, image.base + at, 8);
         if (!image.pointerRva(ptr, colRva) || std::find(cols.begin(), cols.end(), colRva) == cols.end()) continue;
-        if (!image.read(static_cast<DWORD>(at + 24), method) || !image.pointerRva(method, rva) || !image.functionSize(rva, length)) continue;
-        // 请求上下文的包地址、长度，以及包头长度校验均须出现。
-        bool payload = false, sizeCheck = false;
-        for (DWORD i = 0; i + 4 <= (std::min)(length, DWORD{128}); ++i) {
-            const auto q = image.base + rva + i;
-            if ((q[0] == 0x49 || q[0] == 0x4d) && q[1] == 0x8b && (q[2] & 0xc7) == 0x40 && q[3] == 0x18) payload = true;
-            if (i + 4 <= length && q[0] == 0x48 && q[1] == 0x83 && (q[2] & 0xf8) == 0xe8 && q[3] == 5) sizeCheck = true;
-        }
-        if (!payload || !sizeCheck) continue;
+        if (!image.read(static_cast<DWORD>(at + 24), method) || !image.pointerRva(method, rva) ||
+            !requestPayloadLayout(image, rva)) continue;
         handler = reinterpret_cast<NativeRequestHandler>(method);if(vtable)*vtable=static_cast<DWORD>(at+8);++matches;
     }
     return matches == 1;
@@ -905,7 +1044,19 @@ bool FindPartnerRuntimeTarget(HMODULE module, MarriageCommitTarget& target, cons
         }
     }
     for (const auto& call : callsIn(image, target.spawnRva, length)) {
-        DWORD size = 0; if (!image.functionSize(call.second, size)) continue;
+        if (!contents && call.second == target.lookupRva && call.first >= target.spawnRva + 15) {
+            const auto site = image.base + call.first - 15;
+            constexpr BYTE ownerLoad[] = {0x49,0x8b,0x5c,0x24,0x68,0x0f,0xb7,0xd7,0x48,0x8b,0x8b};
+            unsigned offset = 0;
+            std::memcpy(&offset, site + sizeof(ownerLoad), sizeof(offset));
+            if (target.npcKeyOffsets[0] == 0x68 && !std::memcmp(site, ownerLoad, sizeof(ownerLoad)) &&
+                offset && offset < 4096 && offset != target.arrayOffset) {
+                rt.contentsComponentOffset = offset;
+                ++contents;
+            }
+        }
+        // The creator grew past the general function scan limit in 2.07.
+        DWORD size = 0; if (!image.functionSize(call.second, size, 6144)) continue;
         const auto code = image.base + call.second;
         constexpr unsigned char head[] = {0x48,0x8b,0xc4,0x48,0x89,0x58,0x18,0x4c,0x89,0x48,0x20,0x48,0x89,0x50,0x10};
         // 1.0.0.3840 changed only the stack spill offsets in the creator
@@ -1016,13 +1167,19 @@ bool FindPartnerRuntimeTarget(HMODULE module, MarriageCommitTarget& target, cons
         }
     if (divorces != 1) { error = "current-partner divorce caller not unique or not read-only"; return false; }
     if (indexFields!=1 || !rt.playableIndexOffset) { error = "player index field not unique"; return false; }
-    struct Request { const char* name; NativeRequestHandler* destination; const char* reason; };
+    struct Request { const char* name; DWORD packet; NativeRequestHandler* destination; const char* reason; };
     const Request requests[]={
-        {".?AVTrocTrInteractionDoStepReq@pa@@",&rt.stepRequest,"interaction step request incompatible"},
-        {".?AVTrocTrInteractionResetReq@pa@@",&rt.resetRequest,"interaction reset request incompatible"},
-        {".?AVTrocTrQuestDialogEndReq@pa@@",&rt.dialogueEndRequest,"dialogue end request incompatible"}
+        {".?AVTrocTrInteractionDoStepReq@pa@@",0xc3e,&rt.stepRequest,"interaction step request incompatible"},
+        {".?AVTrocTrInteractionResetReq@pa@@",0x8dd,&rt.resetRequest,"interaction reset request incompatible"},
+        {".?AVTrocTrQuestDialogEndReq@pa@@",0xc2e,&rt.dialogueEndRequest,"dialogue end request incompatible"}
     };
-    for(const auto& request:requests)if(!requestHandler(image,request.name,*request.destination)){error=request.reason;return false;}
+    for (const auto& request : requests) {
+        if (!requestHandler(image,request.name,*request.destination) &&
+            !registeredRequest(image,request.packet,4,*request.destination)) {
+            error = request.reason;
+            return false;
+        }
+    }
     error = nullptr; return true;
 }
 
@@ -1254,6 +1411,7 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
             DWORD ms=0;if(method<=0 || method>=image.size || !image.functionSize(static_cast<DWORD>(method),ms))continue;
             // 1.0.0.3840: getCharacterName 传入资料表和角色编号，再读取同一原生文本字段。
             constexpr BYTE tableLoad[]={0x8b,0xd7,0x48,0x8b,0x0d};
+            constexpr BYTE tableLoad3999[]={0x8b,0xd5,0x48,0x8b,0x0d};
             constexpr BYTE tableText[]={0x48,0x85,0xc0,0x48,0x0f,0x45,0xc8,
                 0x48,0x8b,0x89,0x10,1,0,0,0x48,0x8b,0x01,0x33,0xd2,0xff,0x50,0x08};
             constexpr BYTE lookupEntry[]={0x48,0x89,0x5c,0x24,8,0x48,0x89,0x6c,0x24,0x18,
@@ -1262,7 +1420,8 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
             for(const auto& call:callsIn(image,static_cast<DWORD>(method),ms,false)) {
                 if(call.first<method+9 || call.first+12+sizeof(tableText)>static_cast<DWORD>(method)+ms)continue;
                 const auto site=image.base+call.first;
-                if(std::memcmp(site-9,tableLoad,sizeof(tableLoad)) ||
+                if((std::memcmp(site-9,tableLoad,sizeof(tableLoad)) &&
+                    std::memcmp(site-9,tableLoad3999,sizeof(tableLoad3999))) ||
                     std::memcmp(site+5,"\x48\x8b\x0d",3) ||
                     std::memcmp(site+12,tableText,sizeof(tableText)))continue;
                 usesTableLookup=tablePath=true;
@@ -1328,7 +1487,8 @@ bool FindBeautyUiTarget(HMODULE module,const MarriageCommitTarget& marriage,Beau
 bool FindPartnerNameTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerNameTarget& target,const char** error) {
     target={};Image image;NativeRequestHandler ack=nullptr;
     if(error)*error="native character-name acknowledgement not uniquely verified";
-    if(!image.open(module) || !requestHandler(image,".?AVTrocTrChangeCharacterNameAck@pa@@",ack))return false;
+    if(!image.open(module) || (!requestHandler(image,".?AVTrocTrChangeCharacterNameAck@pa@@",ack) &&
+        !registeredRequest(image,0xc10,1,ack)))return false;
     DWORD begin=0,size=0;
     if(!image.pointerRva(reinterpret_cast<std::uintptr_t>(ack),begin) || !image.functionSize(begin,size))return false;
     PartnerNameTarget found{};unsigned assignments=0,worlds=0,registries=0;
@@ -1399,8 +1559,9 @@ bool FindPartnerNameTarget(HMODULE module,const MarriageCommitTarget& marriage,P
 bool FindPartnerSummonTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerSummonTarget& target,const char*& error) {
     target={};Image image;NativeRequestHandler handler=nullptr;DWORD vtable=0;
     error="native summon request ABI not verified";
-    if(!image.open(module) || !marriage.lookupRva || !marriage.spawnRva ||
-        !requestHandler(image,".?AVTrocTrSpawnOrUnspawnLivingTogetherNpcReq@pa@@",handler,&vtable))return false;
+    if(!image.open(module) || !marriage.lookupRva || !marriage.spawnRva)return false;
+    if (!requestHandler(image,".?AVTrocTrSpawnOrUnspawnLivingTogetherNpcReq@pa@@",handler,&vtable) &&
+        !registeredRequest(image,0xa9c,4,handler,&vtable))return false;
     DWORD packet=0;unsigned descriptors=0;
     for(const auto& span:image.spans)if(span.executable)for(DWORD at=span.begin;at+14<=span.end;++at) {
         const auto p=image.base+at;
@@ -1639,6 +1800,8 @@ bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,P
     if(helpers!=1){error="home helper or house layout not uniquely verified";return false;}
     constexpr BYTE enterArgs[]={0x41,0xb1,1,0x44,0x8b,0xc3,0x48,0x8b,0x55,0xc8};
     constexpr BYTE leaveArgs[]={0x45,0x33,0xc9,0x44,0x8b,0xc3,0x48,0x8b,0x55,0xc8};
+    constexpr BYTE enterArgs3999[]={0x41,0xb1,1,0x44,0x8b,0xc3,0x48,0x8b,0x55,0xd0};
+    constexpr BYTE leaveArgs3999[]={0x45,0x33,0xc9,0x44,0x8b,0xc3,0x48,0x8b,0x55,0xd0};
     DWORD enter=0,parent=0,leaveParent=0;unsigned enters=0,leaves=0;
     for(const auto& span:image.spans)if(span.executable) {
         DWORD at=span.begin;
@@ -1647,8 +1810,10 @@ bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,P
             at=static_cast<DWORD>(p-image.base)+1;std::int32_t rel=0;std::memcpy(&rel,p+1,4);
             if(static_cast<std::int64_t>(at)+4+rel!=helper || at-1<span.begin+10)continue;
             DWORD begin=0;if(!image.functionRoot(at-1,begin))continue;
-            if(!std::memcmp(p-10,enterArgs,sizeof(enterArgs))){enter=at+4;parent=begin;++enters;}
-            else if(!std::memcmp(p-10,leaveArgs,sizeof(leaveArgs))){leaveParent=begin;++leaves;}
+            if(!std::memcmp(p-10,enterArgs,sizeof(enterArgs)) ||
+                !std::memcmp(p-10,enterArgs3999,sizeof(enterArgs3999))){enter=at+4;parent=begin;++enters;}
+            else if(!std::memcmp(p-10,leaveArgs,sizeof(leaveArgs)) ||
+                !std::memcmp(p-10,leaveArgs3999,sizeof(leaveArgs3999))){leaveParent=begin;++leaves;}
         }
     }
     if(enters!=1 || leaves!=1 || parent!=leaveParent){error="home enter and leave callers not uniquely paired";return false;}
@@ -1658,14 +1823,57 @@ bool FindHomePartnerTarget(HMODULE module,const MarriageCommitTarget& marriage,P
     target.homeEnterReturn=const_cast<BYTE*>(image.base+enter);error=nullptr;return true;
 }
 
+namespace {
+bool findConstructedPartyVtable(const Image& image, unsigned actorIdOffset, unsigned leaderOffset,
+    DWORD& vtable, DWORD& leaveRva) {
+    if (actorIdOffset >= 128) return false;
+    BYTE ownerCompare[] = {0x44,0x8b,0xb9,0,0,0,0,0x4c,0x8b,0x4f,8,0x45,0x8b,0x49,0,0x45,0x3b,0xf9};
+    std::memcpy(ownerCompare + 3, &leaderOffset, sizeof(leaderOffset));
+    ownerCompare[14] = static_cast<BYTE>(actorIdOffset);
+    constexpr BYTE leaveHead[] = {0x48,0x89,0x5c,0x24,8,0x48,0x89,0x74,0x24,0x10,0x44,0x88,0x4c,0x24,0x20};
+    constexpr BYTE loadVtable[] = {0x48,0x8d,0x05};
+    constexpr BYTE setVtable[] = {0x48,0x89,0x07};
+    constexpr unsigned leaderCheckedLeaveSlot = 50;
+
+    unsigned matches = 0;
+    for (const auto& span : image.spans) {
+        if (!span.executable) continue;
+        for (DWORD at = span.begin + 9; at + 10 <= span.end; ++at) {
+            const auto q = image.base + at;
+            if (q[0] != 0x48 || std::memcmp(q, loadVtable, sizeof(loadVtable)) ||
+                std::memcmp(q + 7, setVtable, sizeof(setVtable)) ||
+                std::memcmp(q - 9, "\x48\x8b\xcf\xe8", 4) || q[-1] != 0x90) continue;
+            std::int32_t relative = 0;
+            std::memcpy(&relative, q + 3, sizeof(relative));
+            const auto table = static_cast<std::int64_t>(at) + 7 + relative;
+            if (table <= 0 || table + (leaderCheckedLeaveSlot + 2) * 8 > image.size || table % 8) continue;
+            DWORD candidate = 0, size = 0;
+            std::uintptr_t leave = 0, first = 0;
+            if (!image.read(static_cast<DWORD>(table), first) ||
+                !image.read(static_cast<DWORD>(table) + leaderCheckedLeaveSlot * 8, leave) ||
+                !image.pointerRva(leave, candidate) || !image.functionSize(candidate, size) ||
+                size < sizeof(leaveHead) || std::memcmp(image.base + candidate, leaveHead, sizeof(leaveHead)) ||
+                !codeHas(image, candidate, size, ownerCompare, sizeof(ownerCompare))) continue;
+            DWORD firstRva = 0;
+            if (!image.pointerRva(first, firstRva) || !image.contains(firstRva, 1, true)) continue;
+            if (vtable == table && leaveRva == candidate) continue;
+            if (++matches != 1) return false;
+            vtable = static_cast<DWORD>(table);
+            leaveRva = candidate;
+        }
+    }
+    return matches == 1;
+}
+}
+
 bool FindPartnerRecallTarget(HMODULE module,const MarriageCommitTarget& marriage,PartnerSummonTarget& target,const char*& error) {
     target.leaveParty=nullptr;target.partyVtable=nullptr;target.leavePartyRva=0;
     target.partyComponentOffset=target.partyActiveOffset=target.partyGroupOffset=target.partyLeaderOffset=0;
     Image image;DWORD controlSize=0,createRva=0,createSize=0,partyVtable=0;
     error="native follower-party leave path not verified";
     if(!image.open(module) || !image.functionSize(marriage.spawnRva,controlSize) ||
-        !image.pointerRva(reinterpret_cast<std::uintptr_t>(marriage.runtime.create),createRva) || !image.functionSize(createRva,createSize) ||
-        !primaryVtable(image,".?AVServerPartyActorComponent@pa@@",partyVtable))return false;
+        !image.pointerRva(reinterpret_cast<std::uintptr_t>(marriage.runtime.create),createRva) ||
+        !image.functionSize(createRva,createSize,6144))return false;
     unsigned blockerMatches=0,partyOffset=0,activeOffset=0,groupOffset=0,leaderOffset=0;
     for(DWORD i=0;i+34<=controlSize;++i) {
         const auto p=image.base+marriage.spawnRva+i;
@@ -1676,6 +1884,23 @@ bool FindPartnerRecallTarget(HMODULE module,const MarriageCommitTarget& marriage
     }
     if(blockerMatches!=1 || !partyOffset || partyOffset>4096 || !activeOffset || activeOffset>4096 || !groupOffset || groupOffset>4096 || !leaderOffset || leaderOffset>4096) {
         error="native party refusal fields not unique";return false;
+    }
+    if (!primaryVtable(image,".?AVServerPartyActorComponent@pa@@",partyVtable)) {
+        DWORD leaveRva = 0;
+        partyVtable = 0;
+        if (!findConstructedPartyVtable(image, marriage.runtime.actorIdOffset, leaderOffset, partyVtable, leaveRva)) {
+            error = "native follower leave vtable not uniquely verified";
+            return false;
+        }
+        target.leaveParty = reinterpret_cast<NativePartnerPartyLeave>(image.base + leaveRva);
+        target.leavePartyRva = leaveRva;
+        target.partyVtable = reinterpret_cast<void**>(image.base + partyVtable);
+        target.partyComponentOffset = partyOffset;
+        target.partyActiveOffset = activeOffset;
+        target.partyGroupOffset = groupOffset;
+        target.partyLeaderOffset = leaderOffset;
+        error = nullptr;
+        return true;
     }
     unsigned matches=0;
     for(unsigned slot=0;slot<64;++slot) {

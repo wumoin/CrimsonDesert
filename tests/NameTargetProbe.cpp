@@ -29,9 +29,19 @@ int wmain(int argc,wchar_t** argv) {
             std::memcpy(image+s.VirtualAddress,bytes.data()+s.PointerToRawData,s.SizeOfRawData);
     }
     const auto module=reinterpret_cast<HMODULE>(image);
-    ConditionTarget living{};MarriageCommitTarget marriage{};PartnerNameTarget names{};BeautyUiTarget ui{};PartnerSummonTarget summon{};
+    ConditionTarget conditions[static_cast<unsigned>(ConditionKind::Count)]{};
+    MarriageCommitTarget marriage{};PartnerNameTarget names{};BeautyUiTarget ui{};PartnerSummonTarget summon{};
     const char* error=nullptr;
-    bool ok=FindConditionTarget(module,living,error,ConditionKind::LivingTogether) &&
+    for (unsigned i=0;i<static_cast<unsigned>(ConditionKind::Count);++i) {
+        if (!FindConditionTarget(module,conditions[i],error,static_cast<ConditionKind>(i))) {
+            printf("Condition %u: FAIL (%s)\n",i,error?error:"no layout error");
+            VirtualFree(image,0,MEM_RELEASE);
+            return 1;
+        }
+        printf("Condition %u: PASS evaluator RVA=%lx\n",i,conditions[i].evaluatorRva);
+    }
+    const auto& living=conditions[static_cast<unsigned>(ConditionKind::LivingTogether)];
+    bool ok=
         FindMarriageCommitTarget(module,marriage,error,living.evaluator) && FindPartnerRuntimeTarget(module,marriage,error) &&
         FindBeautyPartnerLookup(module,marriage) && FindBeautyUiTarget(module,marriage,ui) && FindPartnerNameTarget(module,marriage,names,&error) &&
         FindPartnerSummonTarget(module,marriage,summon,error) && FindPartnerRecallTarget(module,marriage,summon,error);
@@ -80,6 +90,8 @@ int wmain(int argc,wchar_t** argv) {
         const char* restoreError=nullptr;
         const bool restoreOk=FindPartnerRestoreTarget(module,marriage,restoreError);
         printf("Partner restore: %s (%s), RVA=%lx\n",restoreOk?"PASS":"UNAVAILABLE",restoreError?restoreError:"verified",marriage.runtime.restoreRva);
+        if(nt->FileHeader.TimeDateStamp==0x6b196c20 && nt->OptionalHeader.SizeOfImage==0x13ba7000 &&
+            (!homeOk || !restoreOk))ok=false;
         if(summon.playableInfoByPointer) {
             auto* entry=reinterpret_cast<BYTE*>(summon.playableInfoByPointer);const auto original=*entry;*entry=0xcc;
             PartnerSummonTarget changed{};const char* changedError=nullptr;
